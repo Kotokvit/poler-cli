@@ -75,6 +75,7 @@ hyperfine --warmup 2 \
 Run the head-to-head battle or the automated 5-level stress suite:
 ```bash
 python3 benches/battle_rg.py /path/to/codebase
+python3 benches/token_benchmark.py /path/to/codebase
 python3 benches/stress_5levels.py
 ```
 
@@ -220,10 +221,10 @@ To provide rock-solid predictability for AI agents, LLM pipelines, and IDE integ
 
 ## 🧪 Testing & Verification
 
-All 185 Rust unit and integration tests, plus full live regression test suites, pass 100% cleanly:
+All 539 Rust unit and integration tests, plus full live regression test suites, pass 100% cleanly:
 
 ```bash
-# 1. Native Rust unit & integration test suite (184 unit + 1 integration)
+# 1. Native Rust unit & integration test suite (538 unit + 1 integration)
 cargo test
 
 # 2. Live container CRC-32 & VFS integrity test suite (10/10)
@@ -254,6 +255,10 @@ For commercial licensing (closed-source embedding, custom engine pipelines, high
 - **Email:** [vitalijkotok18@gmail.com](mailto:vitalijkotok18@gmail.com)
 - **GitHub:** [https://github.com/Kotokvit](https://github.com/Kotokvit)
 - **Phone:** +380 93 798 1708
+
+### Enterprise Licensing & Dependency Audit
+- **Commercial / Enterprise Buyout (`Section 5.2`):** Organizations embedding `poler-cli` in proprietary IDEs, SaaS platforms, or AI agent products can sign an **Enterprise Agreement** (one-time license or full commercial IP package for `poler-cli`) to waive the 5% quarterly gross-revenue royalty (`Section 5.3`). Separate private tools (`poler-engine`) are excluded and remain independent.
+- **Clean Third-Party Dependency Tree:** Audited via `cargo metadata` across all 220 external crates in `Cargo.lock` — **0 GPL-only or AGPL dependencies** (all crates are permissive `MIT`, `Apache-2.0`, `BSD`, `ISC`, `Unicode-3.0`, `Zlib`, `CC0-1.0`; dual-licensed `r-efi` is used under `MIT OR Apache-2.0`).
 
 ---
 

@@ -10,11 +10,14 @@ Copyright (c) 2025–2026 POLER Engineering Core. All rights reserved.
 
 ## 1. Definitions
 
-- **"Licensor"** means POLER Engineering Core, the author and rights holder of
-  the POLER Engine and POLER Harvest software.
-- **"Engine"** means POLER Engine, POLER Harvest, including source code,
+- **"Licensor"** means POLER Engineering Core (Vitalij Kotok / Kotokvit), the
+  author and rights holder of the POLER CLI, POLER Harvest, and covered
+  POLER Engineering Core software.
+- **"Engine"** means POLER CLI (`poler`), POLER Harvest, and any source code,
   object code, binary distributions, documentation, build scripts, and all
-  updates and versions thereof distributed under this License.
+  updates and versions thereof distributed by the Licensor under this License
+  (excluding separate private/closed-source components such as `poler-engine`
+  not published under this License).
 - **"Source Code"** means the human-readable source form of the software as made
   available in the Licensor's official repository.
 - **"Modifications"** means any addition to, deletion from, or alteration of
@@ -173,4 +176,4 @@ Enterprise Agreement specifies otherwise.
 
 **Contact / Notification Email:** vitalijkotok18@gmail.com  
 **Phone / Direct Contact:** +380937981708  
-**Official repository:** https://github.com/poler-engine-org/poler-harvest
+**Official repositories:** https://github.com/Kotokvit/poler-cli | https://github.com/poler-engine-org/poler-harvest

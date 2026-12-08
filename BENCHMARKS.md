@@ -86,4 +86,22 @@ cp target/release/poler ~/.local/bin/
 
 # Run the 5-level benchmark suite
 python3 benches/stress_5levels.py
+
+# Run the reproducible AI-agent token-savings benchmark (rg + file reads vs poler)
+python3 benches/token_benchmark.py
 ```
+
+---
+
+## 🤖 AI-Agent Context Token & Latency Benchmark (`benches/token_benchmark.py`)
+
+Measured on `./src` (`poler-cli v0.100.0`, comparing `rg` + reading top-3 matched files vs warm `poler harvest` section extraction and `poler scan --format ai-json --top-n 3 --max-relations 8`):
+
+| Query | Baseline (`rg`+read) | `poler harvest` (snippets) | `poler scan` (`ai-json`) | Token Savings (`harvest` / `scan`) | Warm `harvest` |
+| :--- | ---: | ---: | ---: | :---: | ---: |
+| `replace_match` | 81,109 tok | 1,588 tok | 5,326 tok | **98.0%** / **93.4%** | 2.27 ms |
+| `fastcdc` | 10,567 tok | 1,540 tok | 8,479 tok | **85.4%** / **19.8%** | 3.73 ms |
+| `ContextAnchor` | 22,688 tok | 495 tok | 2,311 tok | **97.8%** / **89.8%** | 1.95 ms |
+| `Piece` | 43,847 tok | 4,975 tok | 5,698 tok | **88.7%** / **87.0%** | 3.60 ms |
+| `vfs_open` | 64,357 tok | 656 tok | 2,547 tok | **99.0%** / **96.0%** | 2.00 ms |
+| **TOTAL (5 queries)** | **222,568 tok** | **9,254 tok** | **24,361 tok** | **95.8% / 89.1%** | **13.54 ms** |
