@@ -196,6 +196,60 @@ def e5b():
     return (ok, f"rc={rc}, content={open(p).read()!r}")
 test("E5b control: balanced edit succeeds (rc=0)", e5b)
 
+# ═══════════ 4. SCAN ALIASES & BROKEN PIPE ═══════════
+
+def s1_top_aliases():
+    d = f"{SB}/scan_alias"
+    os.makedirs(d, exist_ok=True)
+    for i in range(4):
+        with open(f"{d}/mod_{i}.rs", "w") as f:
+            f.write(f"pub fn target_needle_{i}() {{ let needle_sym = {i}; }}\n" * 8)
+    for flag in ("--top-n", "--top", "--top-k"):
+        rc, out = run("scan", d, "-q", "needle_sym", "--format", "ai-json", flag, "1")
+        if rc != 0:
+            return (False, f"{flag} failed: rc={rc}, out={out[:160]!r}")
+        data = jsonlib.loads(out)
+        anchors = data.get("anchors", [])
+        if len(anchors) > 1:
+            return (False, f"{flag} did not limit to 1: got {len(anchors)}")
+    return (True, "all 3 flags (--top-n, --top, --top-k) accepted and enforced limit=1")
+test("S1 scan --top / --top-k / --top-n aliases", s1_top_aliases)
+
+def _check_broken_pipe(*cmd_args):
+    proc = subprocess.Popen(
+        [POLER, *cmd_args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=SB,
+    )
+    chunk = proc.stdout.read(64)
+    proc.stdout.close()
+    stderr_text = proc.stderr.read().decode("utf-8", "replace")
+    proc.stderr.close()
+    rc = proc.wait(timeout=15)
+    no_panic = ("panicked at" not in stderr_text) and ("Broken pipe" not in stderr_text)
+    return no_panic, len(chunk), rc, stderr_text
+
+def s2_scan_broken_pipe():
+    d = f"{SB}/pipe_corpus"
+    os.makedirs(d, exist_ok=True)
+    for i in range(12):
+        with open(f"{d}/big_{i}.rs", "w") as f:
+            f.write(("pub fn heavy_pipe_symbol(x: usize) -> usize { x + 1 }\n") * 120)
+    ok, nbytes, rc, err = _check_broken_pipe("scan", d, "-q", "heavy_pipe_symbol", "--format", "ai-json")
+    return (ok and nbytes == 64, f"ok={ok}, read={nbytes}, rc={rc}, stderr={err[:160]!r}")
+test("S2 scan broken pipe zero panic", s2_scan_broken_pipe)
+
+def s3_grep_schema_broken_pipe():
+    d = f"{SB}/pipe_corpus"
+    ok1, n1, rc1, err1 = _check_broken_pipe("grep", "heavy_pipe_symbol", d)
+    ok2, n2, rc2, err2 = _check_broken_pipe("schema")
+    return (
+        ok1 and ok2 and n1 == 64 and n2 == 64,
+        f"grep(ok={ok1},rc={rc1},err={err1[:80]!r}) schema(ok={ok2},rc={rc2},err={err2[:80]!r})",
+    )
+test("S3 grep & schema broken pipe zero panic", s3_grep_schema_broken_pipe)
+
 print("\n== SUMMARY ==")
 passed = sum(1 for _, ok in results if ok)
 print(f"{passed}/{len(results)} passed")

@@ -478,7 +478,7 @@ struct ScanCli {
     pii: ScanPii,
 
     /// Число возвращаемых якорей.
-    #[arg(long = "top-n", default_value_t = 10)]
+    #[arg(long = "top-n", visible_aliases = ["top", "top-k"], default_value_t = 10)]
     top_n: usize,
 
     /// Радиус окна в токенах (полуокно).
@@ -614,15 +614,27 @@ fn run_scan_cli(args: &[String]) -> ExitCode {
         );
     }
 
-    match cli.format {
+    let payload = match cli.format {
         ScanFormat::AiJson => {
-            println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
+            let mut s = serde_json::to_string_pretty(&result).unwrap_or_default();
+            s.push('\n');
+            s
         }
-        ScanFormat::Md => print!("{}", render_markdown(&result)),
-        ScanFormat::Simple => print!("{}", render_simple(&result)),
+        ScanFormat::Md => render_markdown(&result),
+        ScanFormat::Simple => render_simple(&result),
+    };
+    {
+        use std::io::Write;
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        if let Err(e) = out.write_all(payload.as_bytes()).and_then(|_| out.flush()) {
+            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                eprintln!("poler scan: ошибка записи в stdout: {e}");
+                return ExitCode::from(1);
+            }
+            return ExitCode::SUCCESS;
+        }
     }
-    use std::io::Write;
-    let _ = std::io::stdout().flush();
 
     if result.total_hits == 0 {
         ExitCode::from(1)
@@ -1149,8 +1161,17 @@ fn main() -> ExitCode {
         .and_then(|s| s.to_str())
         .unwrap_or("");
 
+    #[inline]
+    fn reset_sigpipe_for_cli() {
+        #[cfg(unix)]
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
+
     // Multicall support
     if file_name == "poler-harvest" {
+        reset_sigpipe_for_cli();
         return run_harvest_cli(&args[1..]);
     }
     if file_name == "poler-edit-core" {
@@ -1158,32 +1179,51 @@ fn main() -> ExitCode {
     }
 
     if args.len() < 2 {
+        reset_sigpipe_for_cli();
         print_help();
         return ExitCode::SUCCESS;
     }
 
     let cmd = args[1].as_str();
     match cmd {
-        "harvest" => run_harvest_cli(&args[2..]),
-        "grep" => run_grep_cli(&args[2..]),
-        "scan" => run_scan_cli(&args[2..]),
+        "harvest" => {
+            reset_sigpipe_for_cli();
+            run_harvest_cli(&args[2..])
+        }
+        "grep" => {
+            reset_sigpipe_for_cli();
+            run_grep_cli(&args[2..])
+        }
+        "scan" => {
+            reset_sigpipe_for_cli();
+            run_scan_cli(&args[2..])
+        }
         "edit" => run_edit_cli(&args[2..]),
-        "view" => run_view_cli(&args[2..]),
+        "view" => {
+            reset_sigpipe_for_cli();
+            run_view_cli(&args[2..])
+        }
         "patch" => run_patch_cli(&args[2..]),
-        "diff" => run_diff_cli(&args[2..]),
+        "diff" => {
+            reset_sigpipe_for_cli();
+            run_diff_cli(&args[2..])
+        }
         "mcp" => {
             let code = poler_cli::core::mcp::run_mcp_stdio();
             ExitCode::from(code as u8)
         }
         "schema" | "--schema" => {
+            reset_sigpipe_for_cli();
             print_schema();
             ExitCode::SUCCESS
         }
         "-h" | "--help" | "help" => {
+            reset_sigpipe_for_cli();
             print_help();
             ExitCode::SUCCESS
         }
         "-V" | "--version" | "version" => {
+            reset_sigpipe_for_cli();
             println!("poler {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
