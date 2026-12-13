@@ -48,7 +48,17 @@ cargo install poler-cli
 
 When an AI agent issues 40 search queries during a 3-minute debugging loop, `ripgrep` re-scans the filesystem from scratch **40 times**, re-parsing ASTs and re-reading NVMe storage.
 
-`poler` eliminates linear scanning entirely: on the first pass, it projects codebase anchors into a persistent, hardware-aligned **16-byte Address Crystal (`.t5a`)** backed by FastCDC and BLAKE3 cache invalidation. First run indexes; every subsequent query hits L1–L3 cache in **2–4 milliseconds**.
+`poler` replaces the vector-RAG path (chunking → embeddings → vector DB) with direct crystal-address retrieval. On eligible runs it projects codebase anchors into a persistent **Address Crystal (`.t5a`)**. A warm query is accepted only when a stat-metadata fingerprint for the complete searchable scope still matches; otherwise POLER performs a full scan and reports the cache miss. The freshness check reads metadata, not file contents. The historical latency figures below predate complete-scope validation and must be remeasured before being treated as current.
+
+## Crystal-first search contract
+
+`poler search <ROOT> -q "<QUERY>" --format json` is the stable machine interface (`poler-address-search/v1`). Its JSONL stream contains a `meta` record, zero or more `file` records, and a final `summary`. Both metadata and summary report `cache_source`, `cache_hit`, `cache_fallback_reason`, `freshness`, `coverage_complete`, and `coverage_entries`; the final summary is authoritative if files change while results are being written.
+
+- A matching `.t5a` entry is used only after the configured searchable scope has been checked for additions, removals, renames, and metadata edits.
+- Missing, old, corrupt, or mismatched crystals fall back to a full scan. Incomplete metadata snapshots disable crystal reuse; read errors or concurrent changes set `coverage_complete` to false.
+- Legacy `.t5a` files remain readable. Entries without the completeness marker are treated as misses and refreshed through the normal scan path; no corpus migration is required.
+- `--no-cache` forces a full scan without reading or updating the crystal.
+- This API returns exact POLER search results and provenance; it does not construct vector embeddings or a separate RAG cache.
 
 ### ⚡ Head-to-Head: Reproducible Benchmark
 

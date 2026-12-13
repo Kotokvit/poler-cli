@@ -6,6 +6,8 @@
 //! * `--listen 127.0.0.1:0` — поднимает локальный коллаборативный сокет для ИИ-агентов
 //!   (выдаёт в stdout `{"ev":"listen_ready","addr":...,"token":...}`). Когда внешний агент
 //!   мутирует открытую вкладку, GUI мгновенно получает `{"ev":"agent_edit",...}`.
+//! * `read_span` и `read_bytes` — ограниченное чтение mmap/Piece-Table окнами строк
+//!   или байтовыми курсорами с сохранением границ UTF-8.
 
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
@@ -491,6 +493,42 @@ impl CoreSession {
                         }),
                         Err(e) => json!({"id": id, "ok": false, "error": e.to_string()}),
                     }
+                }
+                Err(e) => json!({"id": id, "ok": false, "error": e}),
+            },
+
+            "read_bytes" => match self.resolve_or_open_doc(v) {
+                Ok(doc) => {
+                    let requested_start = u64_of(v, "byte_offset");
+                    let max_bytes = v
+                        .get("max_bytes")
+                        .and_then(|x| x.as_u64())
+                        .map(|n| n as usize)
+                        .unwrap_or(256 << 10)
+                        .clamp(4, MAX_READ_SPAN_BYTES);
+                    let b = self.docs.map.get_mut(&doc).unwrap();
+                    let total_bytes = b.total_len();
+                    let start_byte = b.snap_to_char(requested_start.min(total_bytes));
+                    let requested_end = start_byte
+                        .saturating_add(max_bytes as u64)
+                        .min(total_bytes);
+                    let mut end_byte = b.snap_to_char(requested_end);
+                    if end_byte == start_byte && start_byte < total_bytes {
+                        end_byte = b.snap_to_char(
+                            start_byte.saturating_add(4).min(total_bytes),
+                        );
+                    }
+                    let bytes = b.read_range(start_byte, (end_byte - start_byte) as usize);
+                    json!({
+                        "id": id, "ok": true, "doc": doc,
+                        "start_byte": start_byte,
+                        "end_byte": end_byte,
+                        "next_byte": end_byte,
+                        "total_bytes": total_bytes,
+                        "byte_capped": end_byte < total_bytes,
+                        "rev": b.rev,
+                        "text": String::from_utf8_lossy(&bytes),
+                    })
                 }
                 Err(e) => json!({"id": id, "ok": false, "error": e}),
             },
@@ -3507,6 +3545,65 @@ pub fn req_path(v: &Value) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_bytes_pages_large_lines_without_splitting_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large-line.txt");
+        let content = "A💙B";
+        std::fs::write(&path, content).unwrap();
+        let mut session = CoreSession::new();
+
+        let first = session
+            .execute(
+                &json!({
+                    "id": 1,
+                    "cmd": "read_bytes",
+                    "path": path,
+                    "byte_offset": 0,
+                    "max_bytes": 4
+                }),
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["text"], "A");
+        assert_eq!(first["next_byte"], 1);
+        assert_eq!(first["byte_capped"], true);
+
+        let second = session
+            .execute(
+                &json!({
+                    "id": 2,
+                    "cmd": "read_bytes",
+                    "path": path,
+                    "byte_offset": first["next_byte"],
+                    "max_bytes": 4
+                }),
+                true,
+                None,
+            )
+            .unwrap();
+        let third = session
+            .execute(
+                &json!({
+                    "id": 3,
+                    "cmd": "read_bytes",
+                    "path": path,
+                    "byte_offset": second["next_byte"],
+                    "max_bytes": 4
+                }),
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            format!("{}{}{}", first["text"].as_str().unwrap(), second["text"].as_str().unwrap(), third["text"].as_str().unwrap()),
+            content
+        );
+        assert_eq!(third["byte_capped"], false);
+    }
 
     #[test]
     fn cas_expected_rev_and_auto_save_and_outline_protocol() {

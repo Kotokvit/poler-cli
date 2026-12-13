@@ -286,6 +286,11 @@ pub struct HarvestStats {
     pub duration_ms: u128,
     pub truncated: bool,
     pub is_warm: bool,
+    pub cache_source: String,
+    pub cache_fallback_reason: Option<String>,
+    pub freshness: String,
+    pub coverage_complete: bool,
+    pub coverage_entries: u64,
 }
 
 impl HarvestStats {
@@ -837,6 +842,7 @@ struct CrystalQueryEntry {
     skipped_symlink: u32,
     hit_start: u32,
     hit_count: u32,
+    /// Bit 0 marks a scan that completed without read errors.
     _reserved: u32,
 }
 
@@ -863,17 +869,35 @@ pub fn crystal_path_pub() -> PathBuf {
 /// Публічні ключі кристала (scope_key, query_key) — біт-ідентичні
 /// внутрішнім `compute_crystal_keys` (для `memory::bus::SectionKey`).
 pub fn crystal_keys_pub(cfg: &HarvestConfig) -> (u64, u64) {
-    compute_crystal_keys(cfg)
+    let (scope_key, query_key) = compute_crystal_keys(cfg);
+    match filesystem_fingerprint(cfg) {
+        Ok(snapshot) => (scope_key, fingerprinted_query_key(query_key, snapshot.fingerprint)),
+        Err(_) => (scope_key, 0),
+    }
 }
 
 /// Публічна T0-кристалізація для шини: холодний скан + запис кристала
 /// (для `memory remember` з CLI і тестів шини). Повертає кількість хітів.
 pub fn crystallize_pub(cpath: &Path, cfg: &HarvestConfig) -> Result<usize, String> {
     let matcher = Matcher::build(cfg)?;
-    let (scope_key, query_key) = compute_crystal_keys(cfg);
+    let (scope_key, base_query_key) = compute_crystal_keys(cfg);
+    let before = filesystem_fingerprint(cfg)?;
     let (counters, hits) = scan_parallel_with_crystal(cfg, &matcher, cpath, scope_key);
+    let after = filesystem_fingerprint(cfg)?;
+    if before.fingerprint != after.fingerprint {
+        return Err("охват файлов изменился во время индексации; кристалл не обновлён".into());
+    }
+    if counters.errors.load(Ordering::Relaxed) != 0 {
+        return Err("индексация неполна из-за ошибок чтения; кристалл не обновлён".into());
+    }
     let n = hits.len();
-    crystallize_harvest(cpath, scope_key, query_key, &counters, &hits);
+    crystallize_harvest(
+        cpath,
+        scope_key,
+        fingerprinted_query_key(base_query_key, after.fingerprint),
+        &counters,
+        &hits,
+    );
     Ok(n)
 }
 
@@ -886,6 +910,13 @@ pub fn crystal_lookup_pub(
     scope_key: u64,
     query_key: u64,
 ) -> Option<Vec<HitProjection>> {
+    let (expected_scope_key, base_query_key) = compute_crystal_keys(cfg);
+    let snapshot = filesystem_fingerprint(cfg).ok()?;
+    if scope_key != expected_scope_key
+        || query_key != fingerprinted_query_key(base_query_key, snapshot.fingerprint)
+    {
+        return None;
+    }
     let matcher = Matcher::build(cfg).ok()?;
     let (_counters, hits, _dirty) =
         try_crystal_hit(cpath, scope_key, query_key, cfg, &matcher)?;
@@ -946,6 +977,123 @@ fn compute_crystal_keys(cfg: &HarvestConfig) -> (u64, u64) {
     };
     q_h = fnv_mix(q_h, norm_q.as_bytes());
     (scope_h, q_h)
+}
+
+#[derive(Clone, Copy)]
+struct FilesystemFingerprint {
+    fingerprint: u64,
+    entries: u64,
+}
+
+fn fingerprinted_query_key(query_key: u64, fingerprint: u64) -> u64 {
+    fnv_mix(query_key, &fingerprint.to_le_bytes())
+}
+
+/// Fingerprint the exact searchable scope using path and stat metadata only.
+/// This notices additions, removals, renames, and edits without rereading file
+/// contents. Any traversal/stat error disables the crystal fast path.
+fn filesystem_fingerprint(cfg: &HarvestConfig) -> Result<FilesystemFingerprint, String> {
+    let Some(first_root) = cfg.roots.first() else {
+        return Err("no search roots".into());
+    };
+
+    let no_ignore = cfg.no_ignore;
+    let mut builder = WalkBuilder::new(first_root);
+    for root in &cfg.roots[1..] {
+        builder.add(root);
+    }
+    builder
+        .hidden(!cfg.include_hidden)
+        .git_ignore(!no_ignore)
+        .git_global(!no_ignore)
+        .git_exclude(!no_ignore)
+        .ignore(!no_ignore)
+        .parents(!no_ignore)
+        .require_git(false)
+        .threads(1)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let Some(file_type) = entry.file_type() else {
+                return true;
+            };
+            if file_type.is_dir() && !no_ignore {
+                let name = entry.file_name().to_string_lossy();
+                if JUNK_DIRS.iter().any(|dir| name.eq_ignore_ascii_case(dir)) {
+                    return false;
+                }
+            }
+            if file_type.is_file() {
+                if let Some(ext) = entry.path().extension().and_then(|value| value.to_str()) {
+                    let ext = ext.to_ascii_lowercase();
+                    return !BINARY_EXT.iter().any(|binary_ext| *binary_ext == ext);
+                }
+            }
+            true
+        });
+
+    let out_abs = if cfg.out_path.is_absolute() {
+        cfg.out_path.clone()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_default()
+            .join(&cfg.out_path)
+    };
+    let index_path = crystal_path();
+    let index_abs = if index_path.is_absolute() {
+        index_path.clone()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_default()
+            .join(&index_path)
+    };
+    let mut xor = 0u64;
+    let mut sum = 0u64;
+    let mut entries = 0u64;
+    for result in builder.build() {
+        let entry = result.map_err(|error| format!("охват не проверен: {error}"))?;
+        let path = entry.path();
+        if path == cfg.out_path.as_path()
+            || path == out_abs.as_path()
+            || path == index_path.as_path()
+            || path == index_abs.as_path()
+        {
+            continue;
+        }
+        let Some(file_type) = entry.file_type() else {
+            return Err(format!("не удалось определить тип: {}", path.display()));
+        };
+        if file_type.is_symlink() || (!file_type.is_file() && !file_type.is_dir()) {
+            continue;
+        }
+        let metadata = entry
+            .metadata()
+            .map_err(|error| format!("не удалось проверить {}: {error}", path.display()))?;
+        let (mtime_sec, mtime_nsec, size) = meta_mtime_size(&metadata);
+        let mut item = fnv_mix(0xcbf29ce484222325, path.as_os_str().as_encoded_bytes());
+        item = fnv_mix(
+            item,
+            &[
+                file_type.is_dir() as u8,
+                file_type.is_file() as u8,
+            ],
+        );
+        item = fnv_mix(item, &mtime_sec.to_le_bytes());
+        item = fnv_mix(item, &mtime_nsec.to_le_bytes());
+        item = fnv_mix(item, &size.to_le_bytes());
+        xor ^= item;
+        sum = sum.wrapping_add(item.rotate_left(23));
+        entries = entries.saturating_add(1);
+    }
+
+    let mut fingerprint = fnv_mix(0xcbf29ce484222325, &xor.to_le_bytes());
+    fingerprint = fnv_mix(fingerprint, &sum.to_le_bytes());
+    fingerprint = fnv_mix(fingerprint, &entries.to_le_bytes());
+    Ok(FilesystemFingerprint {
+        fingerprint,
+        entries,
+    })
 }
 
 #[cfg(unix)]
@@ -1096,6 +1244,9 @@ fn try_crystal_hit(
         let q: CrystalQueryEntry =
             unsafe { std::ptr::read_unaligned(mmap.as_ptr().add(qpos) as *const CrystalQueryEntry) };
         if q.query_key == query_key && q.scope_key == scope_key {
+            if q._reserved & 1 == 0 {
+                return None;
+            }
             found_q = Some(q);
             break;
         }
@@ -1250,6 +1401,7 @@ fn crystallize_harvest(
         bytes_scanned: u64,
         skipped_binary: u64,
         skipped_symlink: u32,
+        complete: bool,
         hits: Vec<StoredHit>,
     }
 
@@ -1354,6 +1506,7 @@ fn crystallize_harvest(
                                 bytes_scanned: q.bytes_scanned,
                                 skipped_binary: q.skipped_binary,
                                 skipped_symlink: q.skipped_symlink,
+                                complete: q._reserved & 1 != 0,
                                 hits: q_hits,
                             });
                         }
@@ -1401,6 +1554,7 @@ fn crystallize_harvest(
         bytes_scanned: counters.bytes.load(Ordering::Relaxed),
         skipped_binary: counters.binary.load(Ordering::Relaxed),
         skipped_symlink: counters.symlinks.load(Ordering::Relaxed) as u32,
+        complete: counters.errors.load(Ordering::Relaxed) == 0,
         hits: cur_hits,
     });
 
@@ -1454,7 +1608,7 @@ fn crystallize_harvest(
             skipped_symlink: q.skipped_symlink,
             hit_start,
             hit_count: q.hits.len() as u32,
-            _reserved: 0,
+            _reserved: u32::from(q.complete),
         });
     }
 
@@ -1668,26 +1822,75 @@ pub fn run_harvest(cfg: &HarvestConfig) -> Result<HarvestStats, String> {
     }
     let matcher = Matcher::build(cfg)?;
     let cpath = crystal_path();
-    let (scope_key, query_key) = compute_crystal_keys(cfg);
+    let (scope_key, base_query_key) = compute_crystal_keys(cfg);
     let force_crystal = std::env::var_os("POLER_ADDRESS_CRYSTAL").is_some();
 
-    let crystal_hit = if !cfg.no_cache {
-        try_crystal_hit(&cpath, scope_key, query_key, cfg, &matcher)
+    let snapshot_result = if cfg.no_cache {
+        None
+    } else {
+        Some(filesystem_fingerprint(cfg))
+    };
+    let snapshot = snapshot_result
+        .as_ref()
+        .and_then(|result| result.as_ref().ok())
+        .copied();
+    let query_key = snapshot
+        .map(|value| fingerprinted_query_key(base_query_key, value.fingerprint))
+        .unwrap_or(0);
+    let crystal_hit = if let Some(snapshot) = snapshot {
+        let hit = try_crystal_hit(&cpath, scope_key, query_key, cfg, &matcher);
+        match (hit, filesystem_fingerprint(cfg)) {
+            (Some(hit), Ok(after)) if after.fingerprint == snapshot.fingerprint => Some(hit),
+            (Some(_), Ok(_)) => None,
+            (Some(_), Err(_)) | (None, _) => None,
+        }
     } else {
         None
     };
     let is_warm = crystal_hit.is_some();
+    let mut cache_fallback_reason = if cfg.no_cache {
+        Some("cache_disabled".to_string())
+    } else if snapshot.is_none() {
+        Some(format!(
+            "snapshot_incomplete: {}",
+            snapshot_result
+                .as_ref()
+                .and_then(|result| result.as_ref().err())
+                .map(String::as_str)
+                .unwrap_or("unavailable")
+        ))
+    } else if is_warm {
+        None
+    } else if cpath.exists() {
+        Some("crystal_miss_or_stale".to_string())
+    } else {
+        Some("crystal_missing".to_string())
+    };
+    let mut should_crystallize = false;
     let (counters, hits) = if let Some((c_counters, c_hits, dirty)) = crystal_hit {
         if dirty && !cfg.no_cache {
-            crystallize_harvest(&cpath, scope_key, query_key, &c_counters, &c_hits);
+            should_crystallize = true;
         }
         (c_counters, c_hits)
     } else {
         let (s_counters, s_hits) = scan_parallel_with_crystal(cfg, &matcher, &cpath, scope_key);
         let scanned = s_counters.files.load(Ordering::Relaxed);
         let not_truncated = cfg.max_files == 0 || s_hits.len() < cfg.max_files;
-        if !cfg.no_cache && (scanned >= CRYSTAL_MIN_FILES_FOR_AUTO || force_crystal) && not_truncated {
-            crystallize_harvest(&cpath, scope_key, query_key, &s_counters, &s_hits);
+        if !cfg.no_cache
+            && snapshot.is_some()
+            && s_counters.errors.load(Ordering::Relaxed) == 0
+            && (scanned >= CRYSTAL_MIN_FILES_FOR_AUTO || force_crystal)
+            && not_truncated
+        {
+            should_crystallize = true;
+        } else if !cfg.no_cache && !not_truncated {
+            cache_fallback_reason = Some("scan_results_limited".to_string());
+        } else if !cfg.no_cache
+            && s_counters.errors.load(Ordering::Relaxed) != 0
+        {
+            cache_fallback_reason = Some("scan_incomplete".to_string());
+        } else if !cfg.no_cache && snapshot.is_some() && !force_crystal {
+            cache_fallback_reason = Some("below_auto_crystal_threshold".to_string());
         }
         (s_counters, s_hits)
     };
@@ -1715,11 +1918,55 @@ pub fn run_harvest(cfg: &HarvestConfig) -> Result<HarvestStats, String> {
         files_selected: hits.len(),
         duration_ms: t0.elapsed().as_millis(),
         is_warm,
+        cache_source: if is_warm {
+            "address_crystal".to_string()
+        } else {
+            "full_scan".to_string()
+        },
+        cache_fallback_reason,
+        freshness: if snapshot.is_some() {
+            "stat_snapshot".to_string()
+        } else if cfg.no_cache {
+            "disabled".to_string()
+        } else {
+            "unverified".to_string()
+        },
+        coverage_complete: counters.errors.load(Ordering::Relaxed) == 0,
+        coverage_entries: snapshot.map_or_else(
+            || {
+                counters
+                    .files
+                    .load(Ordering::Relaxed)
+                    .saturating_add(counters.dirs.load(Ordering::Relaxed))
+            },
+            |value| value.entries,
+        ),
         ..Default::default()
     };
     write_output(cfg, &hits, &mut stats, &matcher)
         .map_err(|e| format!("запись вывода {}: {e}", cfg.out_path.display()))?;
     stats.duration_ms = t0.elapsed().as_millis();
+
+    if should_crystallize && !cfg.no_cache && stats.read_errors == 0 {
+        match filesystem_fingerprint(cfg) {
+            Ok(after) if snapshot.map(|before| before.fingerprint) == Some(after.fingerprint) => {
+                crystallize_harvest(&cpath, scope_key, query_key, &counters, &hits);
+            }
+            Ok(_) => {
+                stats.changed_during_harvest = stats.changed_during_harvest.saturating_add(1);
+                stats.coverage_complete = false;
+                stats.cache_fallback_reason = Some("snapshot_changed_during_scan".to_string());
+            }
+            Err(reason) => {
+                stats.coverage_complete = false;
+                stats.cache_fallback_reason = Some(format!("snapshot_incomplete: {reason}"));
+            }
+        }
+    }
+
+    if stats.read_errors > 0 || stats.changed_during_harvest > 0 {
+        stats.coverage_complete = false;
+    }
     Ok(stats)
 }
 
@@ -2205,7 +2452,8 @@ fn write_output(
     if cfg.format == HarvestFormat::Markdown {
         write_md_header(&mut w, cfg, stats, use_color)?;
     } else if cfg.format == HarvestFormat::Json {
-        let mut line = String::from("{\"type\":\"meta\",\"roots\":[");
+        let mut line =
+            String::from("{\"type\":\"meta\",\"contract\":\"poler-address-search/v1\",\"roots\":[");
         for (i, r) in cfg.roots.iter().enumerate() {
             if i > 0 {
                 line.push(',');
@@ -2214,8 +2462,22 @@ fn write_output(
         }
         line.push_str("],\"query\":");
         json_escape(&cfg.query, &mut line);
+        line.push_str(",\"cache_source\":");
+        json_escape(&stats.cache_source, &mut line);
+        line.push_str(",\"cache_hit\":");
+        line.push_str(if stats.is_warm { "true" } else { "false" });
+        line.push_str(",\"cache_fallback_reason\":");
+        if let Some(reason) = &stats.cache_fallback_reason {
+            json_escape(reason, &mut line);
+        } else {
+            line.push_str("null");
+        }
+        line.push_str(",\"freshness\":");
+        json_escape(&stats.freshness, &mut line);
         line.push_str(&format!(
-            ",\"regex\":{},\"mode\":\"{}\",\"context\":{}}}\n",
+            ",\"coverage_complete\":{},\"coverage_entries\":{},\"regex\":{},\"mode\":\"{}\",\"context\":{}}}\n",
+            stats.coverage_complete,
+            stats.coverage_entries,
             cfg.regex_mode,
             match cfg.mode {
                 HarvestMode::Sections => "sections",
@@ -2438,12 +2700,25 @@ fn write_output(
         write_md_footer(&mut w, cfg, stats)?;
     } else if cfg.format == HarvestFormat::Json {
         let line = format!(
-            "{{\"type\":\"summary\",\"files_scanned\":{},\"files_matched\":{},\"files_selected\":{},\"sections\":{},\"bytes_written\":{},\"truncated\":{}}}\n",
+            "{{\"type\":\"summary\",\"files_scanned\":{},\"files_matched\":{},\"files_selected\":{},\"sections\":{},\"bytes_scanned\":{},\"bytes_written\":{},\"duration_ms\":{},\"read_errors\":{},\"changed_during_harvest\":{},\"cache_source\":\"{}\",\"cache_hit\":{},\"cache_fallback_reason\":{},\"freshness\":\"{}\",\"coverage_complete\":{},\"coverage_entries\":{},\"truncated\":{}}}\n",
             stats.files_scanned,
             stats.files_matched,
             stats.files_selected,
             stats.sections_written,
+            stats.bytes_scanned,
             w.n,
+            stats.duration_ms,
+            stats.read_errors,
+            stats.changed_during_harvest,
+            stats.cache_source,
+            stats.is_warm,
+            stats.cache_fallback_reason
+                .as_ref()
+                .map(|reason| serde_json::to_string(reason).unwrap_or_else(|_| "null".into()))
+                .unwrap_or_else(|| "null".into()),
+            stats.freshness,
+            stats.coverage_complete,
+            stats.coverage_entries,
             stats.truncated
         );
         w.write_all(line.as_bytes())?;
@@ -2827,16 +3102,76 @@ mod tests {
         let out = outpath("json_shape");
         let mut cfg = HarvestConfig::new(vec![d.clone()], "needle", &out);
         cfg.format = HarvestFormat::Json;
-        run_ok(&cfg);
+        let stats = run_ok(&cfg);
         let text = out_str(&out);
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines.len() >= 3, "meta + file + summary");
         assert!(lines[0].starts_with("{\"type\":\"meta\""));
         assert!(lines[0].contains("\"roots\""));
+        let meta: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(meta["contract"], "poler-address-search/v1");
+        assert_eq!(meta["cache_source"], "full_scan");
+        assert_eq!(meta["cache_hit"], false);
+        assert_eq!(meta["freshness"], "stat_snapshot");
+        assert_eq!(meta["coverage_complete"], true);
+        let summary: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+        assert_eq!(summary["type"], "summary");
+        assert_eq!(summary["cache_hit"], false);
+        assert_eq!(summary["coverage_complete"], true);
+        assert_eq!(stats.cache_fallback_reason.as_deref(), Some("below_auto_crystal_threshold"));
         assert!(lines.last().unwrap().contains("\"type\":\"summary\""));
         for l in &lines {
             assert!(l.starts_with('{') && l.ends_with('}'), "каждая строка — JSON-объект: {l}");
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn address_crystal_misses_after_scope_file_addition() {
+        let d = tmpdir("crystal_new_file");
+        let cpath = d.join("address.t5a");
+        put(&d.join("a.txt"), "needle in the first file\n");
+        let out = outpath("crystal_new_file");
+        let mut cfg = HarvestConfig::new(vec![d.clone()], "needle", &out);
+        cfg.format = HarvestFormat::Address;
+        cfg.max_file_bytes = u64::MAX;
+
+        let matcher = Matcher::build(&cfg).unwrap();
+        let (scope_key, base_query_key) = compute_crystal_keys(&cfg);
+        let before = filesystem_fingerprint(&cfg).unwrap();
+        let query_key = fingerprinted_query_key(base_query_key, before.fingerprint);
+        let (counters, hits) = scan_parallel_with_crystal(&cfg, &matcher, &cpath, scope_key);
+        assert_eq!(hits.len(), 1);
+        crystallize_harvest(&cpath, scope_key, query_key, &counters, &hits);
+        assert!(
+            try_crystal_hit(&cpath, scope_key, query_key, &cfg, &matcher).is_some(),
+            "unchanged scope should hit the address crystal"
+        );
+
+        put(&d.join("b.txt"), "needle added after indexing\n");
+        let after = filesystem_fingerprint(&cfg).unwrap();
+        assert_ne!(before.fingerprint, after.fingerprint);
+        assert_ne!(
+            query_key,
+            fingerprinted_query_key(base_query_key, after.fingerprint),
+            "an added file invalidates the scope-bound query key"
+        );
+        assert!(
+            try_crystal_hit(
+                &cpath,
+                scope_key,
+                fingerprinted_query_key(base_query_key, after.fingerprint),
+                &cfg,
+                &matcher
+            )
+            .is_none(),
+            "the stale crystal must not hide a newly matching file"
+        );
+
+        let (fresh_counters, fresh_hits) =
+            scan_parallel_with_crystal(&cfg, &matcher, &cpath, scope_key);
+        assert_eq!(fresh_hits.len(), 2);
+        assert_eq!(fresh_counters.errors.load(Ordering::Relaxed), 0);
         let _ = fs::remove_dir_all(&d);
     }
 

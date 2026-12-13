@@ -165,6 +165,7 @@ fn print_help() {
            poler <COMMAND> [ARGS...]\n\n\
          CORE COMMANDS:\n  \
            poler harvest <ROOT> \"<QUERY>\" [flags]   Full-disk harvest with L1-L3 cache (.t5a) & ANSI highlighting\n  \
+           poler search <ROOT> -q \"<QUERY>\" [flags] Crystal-first search alias; --format json emits poler-address-search/v1 JSONL\n  \
            poler grep \"<PATTERN>\" [PATH] [flags]    Streaming project grep with .gitignore awareness\n  \
            poler scan <PATH> -q \"<QUERY>\" [flags]   Topographic resonance search: full scenes, eps-density, R(t), K-hop graph (ai-json|md|simple)\n  \
            poler edit [PATH]                       Launch stdio JSON-RPC editor core for IDEs and agents\n  \
@@ -213,8 +214,16 @@ fn print_schema() {
     let schema = json!({
         "engine": "poler",
         "version": env!("CARGO_PKG_VERSION"),
+        "search_contract": {
+            "name": "poler-address-search/v1",
+            "command": "poler search <ROOT> -q <QUERY> --format json",
+            "records": ["meta", "file", "summary"],
+            "freshness": "query crystal keys include a stat-metadata fingerprint for the complete searchable scope; incomplete snapshots fall back to a full scan without a crystal hit",
+            "miss": "full_scan with cache_fallback_reason; coverage_complete=false means the scan encountered read errors or concurrent changes"
+        },
         "subcommands": {
             "harvest": "Полнодисковый сбор файлов и кода с L1-L3 адресацией (.t5a)",
+            "search": "Кристалл-ориентированный поиск; --format json выдаёт poler-address-search/v1 JSONL с источником и свежестью",
             "grep": "Параллельный потоковый grep по кодовой базе с учётом .gitignore",
             "scan": "Топографический резонансный поиск (порт poler-engine): полные сцены, ε-плотность, R(t), K-hop граф, intent код↔проза; --format ai-json|md|simple, --resonance-mode hits|field|psi|poler",
             "edit": "Zero-Copy Piece-Table редакторский сервер (stdio JSON-RPC)",
@@ -790,15 +799,26 @@ fn run_view_cli(args: &[String]) -> ExitCode {
                     }
                 }
             }
-            match b.read_span(line, count, 4 << 20) {
+            let max_bytes = args
+                .iter()
+                .position(|a| a == "--max-bytes")
+                .and_then(|pos| args.get(pos + 1))
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(4 << 20)
+                .clamp(1, poler_cli::core::agent_ops::MAX_READ_SPAN_BYTES);
+            match b.read_span(line, count, max_bytes) {
                 Ok(span) => {
                     if as_json {
                         println!("{}", json!({
                             "ok": true,
                             "path": path.to_string_lossy(),
                             "total_bytes": total_len,
-                            "start_line": line,
+                            "start_line": span.start_line,
+                            "end_line": span.end_line,
+                            "start_byte": span.start_byte,
+                            "end_byte": span.end_byte,
                             "count": count,
+                            "rev": span.rev,
                             "byte_capped": span.byte_capped,
                             "text": span.text,
                         }));
@@ -1186,6 +1206,10 @@ fn main() -> ExitCode {
 
     let cmd = args[1].as_str();
     match cmd {
+        "search" => {
+            reset_sigpipe_for_cli();
+            run_harvest_cli(&args[2..])
+        }
         "harvest" => {
             reset_sigpipe_for_cli();
             run_harvest_cli(&args[2..])

@@ -128,6 +128,10 @@ impl McpServer {
                 _ => crate::harvest::HarvestFormat::Markdown,
             };
             let context = args.get("context").and_then(|x| x.as_u64()).unwrap_or(2) as usize;
+            let no_cache = args
+                .get("no_cache")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
             let temp_out = match tempfile::NamedTempFile::new() {
                 Ok(t) => t.into_temp_path(),
                 Err(e) => return tool_result(json!({ "error": e.to_string() }), true),
@@ -135,9 +139,30 @@ impl McpServer {
             let mut cfg = crate::harvest::HarvestConfig::new(roots, query, temp_out.to_path_buf());
             cfg.format = format;
             cfg.context_lines = context;
+            cfg.include_hidden = args
+                .get("include_hidden")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            cfg.no_ignore = args
+                .get("no_ignore")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            cfg.no_cache = no_cache;
+            if let Some(max_files) = args.get("max_files").and_then(|x| x.as_u64()) {
+                cfg.max_files = max_files as usize;
+            }
             return match crate::harvest::run_harvest(&cfg) {
                 Ok(rep) => {
-                    let text = std::fs::read_to_string(&temp_out).unwrap_or_default();
+                    let text = match std::fs::read_to_string(&temp_out) {
+                        Ok(text) => text,
+                        Err(error) => {
+                            let _ = std::fs::remove_file(&temp_out);
+                            return tool_result(
+                                json!({ "error": format!("read harvest output: {error}") }),
+                                true,
+                            );
+                        }
+                    };
                     let _ = std::fs::remove_file(&temp_out);
                     tool_result(json!({
                         "files_scanned": rep.files_scanned,
@@ -146,6 +171,13 @@ impl McpServer {
                         "sections_written": rep.sections_written,
                         "duration_ms": rep.duration_ms,
                         "is_warm": rep.is_warm,
+                        "cache_source": rep.cache_source,
+                        "cache_fallback_reason": rep.cache_fallback_reason,
+                        "freshness": rep.freshness,
+                        "coverage_complete": rep.coverage_complete,
+                        "coverage_entries": rep.coverage_entries,
+                        "read_errors": rep.read_errors,
+                        "changed_during_harvest": rep.changed_during_harvest,
                         "output": text,
                     }), false)
                 }
@@ -590,15 +622,19 @@ fn mcp_tools_catalog() -> Vec<Value> {
     vec![
         json!({
             "name": "poler_harvest",
-            "description": "Full-disk ultra-fast harvest and code fragment search with L1-L3 address cache (.t5a). Returns structured match sections with line numbers and byte offsets.",
+            "description": "Crystal-first direct address search (replaces chunk/embedding/vector-DB retrieval). Uses a freshness-checked .t5a address crystal and reports cache source, fallback reason, and scan coverage.",
             "inputSchema": {
                 "type": "object",
                 "required": ["roots", "query"],
                 "properties": {
                     "roots": { "type": "array", "items": { "type": "string" }, "description": "Root directories to scan" },
                     "query": { "type": "string", "description": "Search query / substring" },
-                    "format": { "type": "string", "enum": ["sections", "markdown", "json", "address"], "default": "sections" },
-                    "context": { "type": "integer", "default": 2, "description": "Number of context lines around matches" }
+                    "format": { "type": "string", "enum": ["sections", "markdown", "json", "address"], "default": "sections", "description": "json returns JSONL with meta, file, and summary records" },
+                    "context": { "type": "integer", "default": 2, "description": "Number of context lines around matches" },
+                    "max_files": { "type": "integer", "minimum": 0, "default": 20000 },
+                    "include_hidden": { "type": "boolean", "default": false },
+                    "no_ignore": { "type": "boolean", "default": false },
+                    "no_cache": { "type": "boolean", "default": false, "description": "Force a full scan without using or updating the address crystal" }
                 }
             }
         }),
@@ -1142,7 +1178,7 @@ mod tests {
             .handle_rpc(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
             .is_none());
 
-        // 3. tools/list -> 37 инструментов (без poler_calc, Фаза 5+ добавила 8 poler_engine_*)
+        // 3. tools/list exposes the stable catalogue and crystal harvest contract.
         let list = srv
             .handle_rpc(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .unwrap();
@@ -1181,6 +1217,40 @@ mod tests {
             .unwrap()
             .contains("(x + 1) * 3"));
 
+    }
+
+    #[test]
+    fn harvest_mcp_reports_cache_and_coverage_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "needle in the corpus\n").unwrap();
+        let mut srv = McpServer::new();
+
+        let result = srv.dispatch_tool(
+            "poler_harvest",
+            &json!({
+                "root": dir.path(),
+                "query": "needle",
+                "format": "json",
+                "no_cache": true
+            }),
+        );
+        assert_eq!(result["isError"], false);
+        let content = &result["structuredContent"];
+        assert_eq!(content["cache_source"], "full_scan");
+        assert_eq!(content["cache_fallback_reason"], "cache_disabled");
+        assert_eq!(content["freshness"], "disabled");
+        assert_eq!(content["coverage_complete"], true);
+        assert_eq!(content["read_errors"], 0);
+
+        let records = content["output"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records.first().unwrap()["contract"], "poler-address-search/v1");
+        assert_eq!(records.last().unwrap()["type"], "summary");
+        assert_eq!(records.last().unwrap()["cache_fallback_reason"], "cache_disabled");
     }
 
     #[test]
