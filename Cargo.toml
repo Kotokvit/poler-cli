@@ -51,6 +51,9 @@ ureq = { version = "2.10", features = ["json"] }
 lz4_flex = "0.11"
 # petgraph — DiGraph для K-hop графа сущностей (graph/entity_graph.rs, как в poler-engine)
 petgraph = { version = "0.6", features = ["serde-1"] }
+# Форки Kotokvit/*: FST-словари (нечёткий Левенштейн) + RoaringBitmap (булевы пересечения постингов)
+fst = { git = "https://github.com/Kotokvit/fst.git", rev = "bd76b94a32a30c57fb7661474b89862e1e83a702", features = ["levenshtein"] }
+roaring = { git = "https://github.com/Kotokvit/roaring-rs.git", rev = "59b856672f0b3745e37c40326e0ffc46f7a98a3c" }
 
 [dev-dependencies]
 tempfile = "3"

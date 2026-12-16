@@ -148,6 +148,15 @@ impl McpServer {
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false);
             cfg.no_cache = no_cache;
+            cfg.fuzzy = args
+                .get("fuzzy")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+                .min(2) as u8;
+            cfg.boolean_mode = args
+                .get("boolean")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
             if let Some(max_files) = args.get("max_files").and_then(|x| x.as_u64()) {
                 cfg.max_files = max_files as usize;
             }
@@ -178,6 +187,7 @@ impl McpServer {
                         "coverage_entries": rep.coverage_entries,
                         "read_errors": rep.read_errors,
                         "changed_during_harvest": rep.changed_during_harvest,
+                        "expanded_terms": rep.expanded_terms,
                         "output": text,
                     }), false)
                 }
@@ -634,7 +644,9 @@ fn mcp_tools_catalog() -> Vec<Value> {
                     "max_files": { "type": "integer", "minimum": 0, "default": 20000 },
                     "include_hidden": { "type": "boolean", "default": false },
                     "no_ignore": { "type": "boolean", "default": false },
-                    "no_cache": { "type": "boolean", "default": false, "description": "Force a full scan without using or updating the address crystal" }
+                    "no_cache": { "type": "boolean", "default": false, "description": "Force a full scan without using or updating the address crystal" },
+                    "fuzzy": { "type": "integer", "minimum": 0, "maximum": 2, "default": 0, "description": "FST Levenshtein max edit distance (1..2) on .t5x lexicon sidecar" },
+                    "boolean": { "type": "boolean", "default": false, "description": "Enable boolean query operators (AND, OR, NOT / -term) over RoaringBitmap postings in .t5x sidecar" }
                 }
             }
         }),

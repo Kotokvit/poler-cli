@@ -72,6 +72,12 @@ struct HarvestCli {
     #[arg(long = "no-cache")]
     no_cache: bool,
 
+    #[arg(long = "fuzzy", default_value_t = 0)]
+    fuzzy: u8,
+
+    #[arg(long = "boolean")]
+    boolean_mode: bool,
+
     #[arg(short = 'j', long = "threads", default_value_t = 0)]
     threads: usize,
 
@@ -312,6 +318,8 @@ fn run_harvest_cli(args: &[String]) -> ExitCode {
         chunk_bytes: 4 << 20,
         no_cache: cli.no_cache,
         color: cli.color,
+        fuzzy: cli.fuzzy,
+        boolean_mode: cli.boolean_mode,
     };
 
     match run_harvest(&cfg) {

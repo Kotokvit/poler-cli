@@ -241,6 +241,10 @@ pub struct HarvestConfig {
     pub no_cache: bool,
     /// Режим цветового выделения в терминале (auto, always, never).
     pub color: ColorChoice,
+    /// FST-лексикон: макс. расстояние Левенштейна (0 = выкл, 1..=2 = fuzzy).
+    pub fuzzy: u8,
+    /// Включить булевы операторы (AND, OR, NOT/-) через RoaringBitmap (.t5x).
+    pub boolean_mode: bool,
 }
 
 impl HarvestConfig {
@@ -265,6 +269,8 @@ impl HarvestConfig {
             chunk_bytes: DEFAULT_CHUNK,
             no_cache: false,
             color: ColorChoice::Auto,
+            fuzzy: 0,
+            boolean_mode: false,
         }
     }
 }
@@ -291,6 +297,7 @@ pub struct HarvestStats {
     pub freshness: String,
     pub coverage_complete: bool,
     pub coverage_entries: u64,
+    pub expanded_terms: Vec<String>,
 }
 
 impl HarvestStats {
@@ -713,6 +720,37 @@ impl Matcher {
                 .case_insensitive(true)
                 .build()
                 .map_err(|e| format!("regex build: {e}"))?;
+            Ok(Matcher::Re(re, max_len))
+        }
+    }
+
+    fn build_terms(terms: &[String]) -> Result<Self, String> {
+        let non_empty: Vec<&str> = terms
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return Err("нет позитивных термов для поиска".into());
+        }
+        let max_len = non_empty.iter().map(|s| s.len()).max().unwrap_or(1);
+        if non_empty.iter().all(|s| s.is_ascii()) {
+            let ac = AhoCorasickBuilder::new()
+                .match_kind(MatchKind::Standard)
+                .ascii_case_insensitive(true)
+                .build(&non_empty)
+                .map_err(|e| format!("Aho-Corasick terms build: {e}"))?;
+            Ok(Matcher::Ac { ac, max_len })
+        } else {
+            let joined = non_empty
+                .iter()
+                .map(|s| regex::escape(s))
+                .collect::<Vec<_>>()
+                .join("|");
+            let re = regex::bytes::RegexBuilder::new(&joined)
+                .case_insensitive(true)
+                .build()
+                .map_err(|e| format!("regex terms build: {e}"))?;
             Ok(Matcher::Re(re, max_len))
         }
     }
@@ -1834,6 +1872,109 @@ pub fn run_harvest(cfg: &HarvestConfig) -> Result<HarvestStats, String> {
         .as_ref()
         .and_then(|result| result.as_ref().ok())
         .copied();
+
+    // Ветка FST + RoaringBitmap сайдкара (.t5x) для --fuzzy / --boolean.
+    if cfg.fuzzy > 0 || cfg.boolean_mode {
+        let lpath = crate::harvest::lexicon_index::sidecar_path(&cpath, scope_key);
+        let snap_fp = snapshot.map(|s| s.fingerprint).unwrap_or(0);
+        let lex = crate::harvest::lexicon_index::query_lexicon(
+            &lpath,
+            scope_key,
+            snap_fp,
+            &cfg.roots,
+            cfg.include_hidden,
+            cfg.no_ignore,
+            cfg.no_cache,
+            JUNK_DIRS,
+            BINARY_EXT,
+            &cfg.query,
+            cfg.fuzzy.min(2),
+            cfg.boolean_mode,
+        )?;
+        let eff_terms: Vec<String> = if !lex.matched_terms.is_empty() {
+            lex.matched_terms.clone()
+        } else {
+            lex.positive_terms.clone()
+        };
+        let owned_matcher;
+        let eff_matcher = if !eff_terms.is_empty() {
+            owned_matcher = Matcher::build_terms(&eff_terms)?;
+            &owned_matcher
+        } else {
+            &matcher
+        };
+        let counters = ScanCounters::default();
+        counters
+            .files
+            .store(lex.total_indexed_files as u64, Ordering::Relaxed);
+        let cand_hits: Mutex<Vec<FileHit>> = Mutex::new(Vec::new());
+        rayon::scope(|_| {
+            use rayon::prelude::*;
+            lex.candidate_files.par_iter().for_each(|p| {
+                if let Ok(meta) = fs::metadata(p) {
+                    let mut tiny = Vec::new();
+                    if let Some(hit) = scan_file(p, meta.len(), cfg, eff_matcher, &counters, &mut tiny) {
+                        if let Ok(mut g) = cand_hits.lock() {
+                            g.push(hit);
+                        }
+                    }
+                }
+            });
+        });
+        let mut hits = cand_hits.into_inner().unwrap_or_default();
+        hits.sort_by(|a, b| {
+            b.match_count
+                .cmp(&a.match_count)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        hits.retain(|h| h.match_count >= cfg.min_matches);
+        let files_matched = hits.len();
+        if cfg.max_files > 0 {
+            hits.truncate(cfg.max_files);
+        }
+        let mut stats = HarvestStats {
+            files_scanned: lex.total_indexed_files as u64,
+            dirs_scanned: counters.dirs.load(Ordering::Relaxed),
+            bytes_scanned: counters.bytes.load(Ordering::Relaxed),
+            skipped_binary: counters.binary.load(Ordering::Relaxed),
+            skipped_symlink: counters.symlinks.load(Ordering::Relaxed),
+            read_errors: counters.errors.load(Ordering::Relaxed),
+            files_matched,
+            files_selected: hits.len(),
+            duration_ms: t0.elapsed().as_millis(),
+            is_warm: lex.is_warm,
+            cache_source: if lex.is_warm {
+                "lexicon_crystal".to_string()
+            } else {
+                "lexicon_scan".to_string()
+            },
+            cache_fallback_reason: if lex.is_warm {
+                None
+            } else if cfg.no_cache {
+                Some("cache_disabled".to_string())
+            } else {
+                Some("lexicon_cold_build".to_string())
+            },
+            freshness: if snapshot.is_some() {
+                "stat_snapshot".to_string()
+            } else if cfg.no_cache {
+                "disabled".to_string()
+            } else {
+                "unverified".to_string()
+            },
+            coverage_complete: counters.errors.load(Ordering::Relaxed) == 0,
+            coverage_entries: snapshot
+                .map(|v| v.entries)
+                .unwrap_or(lex.total_indexed_files as u64),
+            expanded_terms: lex.matched_terms,
+            ..Default::default()
+        };
+        write_output(cfg, &hits, &mut stats, &eff_matcher)
+            .map_err(|e| format!("запись вывода {}: {e}", cfg.out_path.display()))?;
+        stats.duration_ms = t0.elapsed().as_millis();
+        return Ok(stats);
+    }
+
     let query_key = snapshot
         .map(|value| fingerprinted_query_key(base_query_key, value.fingerprint))
         .unwrap_or(0);
@@ -2475,7 +2616,7 @@ fn write_output(
         line.push_str(",\"freshness\":");
         json_escape(&stats.freshness, &mut line);
         line.push_str(&format!(
-            ",\"coverage_complete\":{},\"coverage_entries\":{},\"regex\":{},\"mode\":\"{}\",\"context\":{}}}\n",
+            ",\"coverage_complete\":{},\"coverage_entries\":{},\"regex\":{},\"mode\":\"{}\",\"context\":{}",
             stats.coverage_complete,
             stats.coverage_entries,
             cfg.regex_mode,
@@ -2485,6 +2626,17 @@ fn write_output(
             },
             cfg.context_lines
         ));
+        if !stats.expanded_terms.is_empty() {
+            line.push_str(",\"expanded_terms\":[");
+            for (i, t) in stats.expanded_terms.iter().enumerate() {
+                if i > 0 {
+                    line.push(',');
+                }
+                json_escape(t, &mut line);
+            }
+            line.push(']');
+        }
+        line.push_str("}\n");
         w.write_all(line.as_bytes())?;
     }
 
