@@ -228,6 +228,41 @@ impl CoreSession {
         Ok(self.engine.as_mut().unwrap())
     }
 
+    /// Автосборка `branch_edits` для poler_sql: несохранённые дельты Piece-Table
+    /// всех ГРЯЗНЫХ открытых вкладок (кроме vfs-вкладок — их координаты не
+    /// соответствуют файлам на диске) в формате движка:
+    /// `[{"path": "...", "edits": [{"op":"insert","pos":N,"len":M}, …]}]`.
+    pub fn collect_live_branch_edits(&self) -> Value {
+        let mut arr = Vec::new();
+        for (doc_id, buf) in &self.docs.map {
+            if !buf.is_dirty() {
+                continue;
+            }
+            if self.vfs_docs.contains_key(doc_id) {
+                continue;
+            }
+            let edits = buf.branch_edits();
+            if edits.is_empty() {
+                continue;
+            }
+            let items: Vec<Value> = edits
+                .iter()
+                .map(|(pos, len, is_insert)| {
+                    if *is_insert {
+                        json!({ "op": "insert", "pos": pos, "len": len })
+                    } else {
+                        json!({ "op": "delete", "pos": pos, "len": len })
+                    }
+                })
+                .collect();
+            arr.push(json!({
+                "path": buf.path().display().to_string(),
+                "edits": items,
+            }));
+        }
+        Value::Array(arr)
+    }
+
     /// Кристалл сессии (ленивая инициализация зашитым crystal_ru.t5c
     /// движка — 22.8 КБ русской топологии, всегда под рукой).
     fn crystal_mut(&mut self) -> Result<&mut crate::crystal::Crystal, String> {
@@ -2161,6 +2196,14 @@ impl CoreSession {
                 }
                 if let Some(be) = v.get("branch_edits") {
                     args["branch_edits"] = be.clone();
+                } else {
+                    // Живые дельты: несохранённые Piece-Table правки открытых вкладок
+                    // автоматически становятся branch_edits — SLICE()/AST_WINDOW()
+                    // в poler-engine режут актуальные байты ещё до save на диск.
+                    let live = self.collect_live_branch_edits();
+                    if !live.as_array().map(|a| a.is_empty()).unwrap_or(true) {
+                        args["branch_edits"] = live;
+                    }
                 }
                 match self.engine_daemon_mut() {
                     Err(e) => json!({"id": id, "ok": false, "error": e}),
@@ -3582,6 +3625,55 @@ pub fn req_path(v: &Value) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_auto_pulls_branch_edits_from_dirty_buffers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.md");
+        std::fs::write(&path, "alpha beta gamma\n").unwrap();
+
+        let mut session = CoreSession::new();
+
+        // 1. Нет грязных вкладок -> пустой список branch_edits
+        assert_eq!(session.collect_live_branch_edits(), json!([]));
+
+        // 2. Открываем вкладку и правим БЕЗ сохранения
+        let open = session
+            .execute(&json!({"id": 1, "cmd": "open", "path": path}), true, None)
+            .unwrap();
+        assert_eq!(open["ok"], true);
+        let doc = open["doc"].as_u64().unwrap();
+
+        session
+            .execute(&json!({"id": 2, "cmd": "insert_at", "doc": doc, "byte": 6, "text": "XX "}), true, None)
+            .unwrap();
+        let live = session.collect_live_branch_edits();
+        let arr = live.as_array().unwrap();
+        assert_eq!(arr.len(), 1, "one dirty buffer must yield one branch_edits entry");
+        assert_eq!(arr[0]["path"], json!(path.display().to_string()));
+        let edits = arr[0]["edits"].as_array().unwrap();
+        assert_eq!(edits[0]["op"], "insert");
+        assert_eq!(edits[0]["pos"], 6);
+        assert_eq!(edits[0]["len"], 3);
+
+        // 3. Соседние вставки сливаются в одну дельту Piece-Table
+        session
+            .execute(&json!({"id": 3, "cmd": "insert_at", "doc": doc, "byte": 6, "text": "YY "}), true, None)
+            .unwrap();
+        let live2 = session.collect_live_branch_edits();
+        let edits2 = live2[0]["edits"].as_array().unwrap();
+        assert_eq!(edits2[0]["len"], 6, "adjacent inserts at the same anchor must merge");
+
+        // 4. save делает буфер чистым -> живые дельты исчезают
+        session
+            .execute(&json!({"id": 4, "cmd": "save", "doc": doc}), true, None)
+            .unwrap();
+        assert_eq!(
+            session.collect_live_branch_edits(),
+            json!([]),
+            "clean buffers must not leak branch_edits into poler_sql"
+        );
+    }
 
     #[test]
     fn read_bytes_pages_large_lines_without_splitting_utf8() {

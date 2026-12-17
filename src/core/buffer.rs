@@ -329,6 +329,74 @@ impl PolerBuffer {
         self.dirty
     }
 
+    /// Незакоммиченные дельты Piece-Table в координатах ОРИГИНАЛЬНОГО файла
+    /// (каким он был при открытии буфера) — для живой трансляции якорей `.t5a`
+    /// в poler-engine ДО сохранения на диск (`SLICE()`/`AST_WINDOW()` режут
+    /// актуальные байты ещё в открытом буфере редактора).
+    ///
+    /// Возвращает список `(pos, len, is_insert)`: «в позиции `pos` оригинала
+    /// вставлено/удалено `len` байтов». Хвост оригинала за последним куском —
+    /// тоже удаление.
+    pub fn branch_edits(&self) -> Vec<(u32, u32, bool)> {
+        let mut out: Vec<(u32, u32, bool)> = Vec::new();
+        let mut orig_cursor: u64 = 0;
+        let mut pend_insert: Option<(u64, u64)> = None;
+
+        fn flush(out: &mut Vec<(u32, u32, bool)>, pend: &mut Option<(u64, u64)>) {
+            if let Some((pos, len)) = pend.take() {
+                if len > 0 {
+                    out.push((
+                        pos.min(u32::MAX as u64) as u32,
+                        len.min(u32::MAX as u64) as u32,
+                        true,
+                    ));
+                }
+            }
+        }
+
+        for p in &self.pieces {
+            match p.src {
+                Src::Orig { start } => {
+                    flush(&mut out, &mut pend_insert);
+                    if start > orig_cursor {
+                        out.push((
+                            orig_cursor.min(u32::MAX as u64) as u32,
+                            (start - orig_cursor).min(u32::MAX as u64) as u32,
+                            false,
+                        ));
+                    }
+                    orig_cursor = start + u64::from(p.len);
+                }
+                Src::Edit { .. } => match pend_insert {
+                    // соседние Edit-куски сливаются в одну вставку
+                    Some((pos, ref mut len)) if pos == orig_cursor => {
+                        *len += u64::from(p.len);
+                    }
+                    _ => {
+                        flush(&mut out, &mut pend_insert);
+                        pend_insert = Some((orig_cursor, u64::from(p.len)));
+                    }
+                },
+            }
+        }
+        flush(&mut out, &mut pend_insert);
+
+        // Хвост оригинала за последним куском (включая EOF-обрезания) — удаление
+        let orig_len = self
+            .mmap
+            .as_ref()
+            .map(|m| m.len() as u64)
+            .unwrap_or(orig_cursor);
+        if orig_cursor < orig_len {
+            out.push((
+                orig_cursor.min(u32::MAX as u64) as u32,
+                (orig_len - orig_cursor).min(u32::MAX as u64) as u32,
+                false,
+            ));
+        }
+        out
+    }
+
     pub fn stats(&self) -> BufferStats {
         BufferStats {
             path: self.path.clone(),
@@ -1541,3 +1609,4 @@ mod tests {
         assert_eq!(b.path(), p2.as_path());
     }
 }
+
