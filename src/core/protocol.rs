@@ -2149,6 +2149,43 @@ impl CoreSession {
                 }
             }
 
+            "engine_sql" | "sql" => {
+                let Some(query) = v.get("query").and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty()) else {
+                    return Some(json!({"id": id, "ok": false,
+                        "error": "sql: query field is required"}));
+                };
+                let mut args = json!({ "query": query });
+                if let Some(root) = v.get("root").or_else(|| v.get("path")).and_then(|x| x.as_str()) {
+                    args["root"] = json!(root);
+                }
+                if let Some(be) = v.get("branch_edits") {
+                    args["branch_edits"] = be.clone();
+                }
+                match self.engine_daemon_mut() {
+                    Err(e) => json!({"id": id, "ok": false, "error": e}),
+                    Ok(d) => match d.tool("poler_sql", args) {
+                        Err(e) => json!({"id": id, "ok": false, "error": e}),
+                        Ok(r) => {
+                            let is_err = r.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false);
+                            if is_err {
+                                let msg = r.get("text").and_then(|t| t.as_str()).unwrap_or("sql error");
+                                json!({"id": id, "ok": false, "error": msg})
+                            } else {
+                                let mut out = r;
+                                if let Some(obj) = out.as_object_mut() {
+                                    obj.remove("is_error");
+                                    obj.insert("id".to_string(), json!(id));
+                                    obj.insert("ok".to_string(), json!(true));
+                                    obj.insert("engine".to_string(), json!("poler-engine"));
+                                }
+                                out
+                            }
+                        }
+                    },
+                }
+            }
+
             "engine_grep" => {
                 let Some(pattern) = v.get("pattern").and_then(|x| x.as_str())
                     .filter(|s| !s.is_empty()) else {

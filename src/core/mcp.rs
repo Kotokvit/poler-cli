@@ -453,6 +453,11 @@ impl McpServer {
                 default_str(&mut q, "output", "content");
                 q
             }
+            "poler_sql" | "poler_engine_sql" => {
+                let mut q = args.clone();
+                set_cmd(&mut q, "engine_sql");
+                q
+            }
             "poler_engine_pack" => {
                 let mut q = args.clone();
                 set_cmd(&mut q, "engine_pack");
@@ -1075,6 +1080,19 @@ fn mcp_tools_catalog() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "poler_sql",
+            "description": "Execute SQL query over POLER-DB via live engine gate (provenance files, ZPS2+BM25 fts(), AST_WINDOW(file_id, offset) up to 16KiB, exact calc()).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string", "description": "SQL query, e.g. \"SELECT rel_path, kind, bm25 FROM fts('FRotator') ORDER BY bm25 DESC LIMIT 10\"" },
+                    "root": { "type": "string", "description": "Optional directory root to index or bind" },
+                    "branch_edits": { "type": "array", "description": "Optional uncommitted Piece-Table edits for live anchor translation" }
+                }
+            }
+        }),
+        json!({
             "name": "poler_engine_grep",
             "description": "Exact grep via live engine: exhaustive matches, .gitignore traversal, -A/-B context, structured JSON report.",
             "inputSchema": {
@@ -1195,10 +1213,10 @@ mod tests {
             .handle_rpc(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 39);
+        assert_eq!(tools.len(), 40);
         let names: Vec<&str> = tools.iter()
             .filter_map(|t| t["name"].as_str()).collect();
-        for expected in ["poler_engine_status", "poler_engine_search", "poler_engine_grep",
+        for expected in ["poler_sql", "poler_engine_status", "poler_engine_search", "poler_engine_grep",
                          "poler_engine_pack", "poler_engine_squeeze", "poler_engine_archive_ls",
                          "poler_engine_impact", "poler_engine_crystal_ingest"] {
             assert!(names.contains(&expected), "нет инструмента {expected}");

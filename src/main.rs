@@ -175,6 +175,7 @@ fn print_help() {
            poler grep \"<PATTERN>\" [PATH] [flags]    Streaming project grep with .gitignore awareness\n  \
            poler scan <PATH> -q \"<QUERY>\" [flags]   Topographic resonance search: full scenes, eps-density, R(t), K-hop graph (ai-json|md|simple)\n  \
            poler edit [PATH]                       Launch stdio JSON-RPC editor core for IDEs and agents\n  \
+           poler sql \"<QUERY>\" [ROOT]              Run POLER-DB SQL via poler edit -> engine_gate (provenance, ZPS2, AST)\n  \
            poler view <PATH> [--lines A..B] [--json] Instant viewer for text, 40GB logs, DOCX, EPUB, PDF\n  \
            poler patch <PATH> <OLD> <NEW> [flags]  Atomic surgical replacement (--dry-run, --diff, --json, --entry)\n  \
            poler diff <PATH>                       Show diff of unsaved Piece-Table modifications\n  \
@@ -1130,6 +1131,54 @@ fn run_diff_cli(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_sql_cli(args: &[String]) -> ExitCode {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        println!(
+            "poler sql — Суверенный SQL POLER-DB через мост poler edit -> poler-engine (ZPS2 + BM25 + AST + Calc)\n\n\
+             USAGE:\n  \
+               poler sql \"<SQL_QUERY>\" [ROOT]\n  \
+               echo '{{\"id\":1,\"cmd\":\"sql\",\"root\":\"<ROOT>\",\"query\":\"...\"}}' | poler-edit-core\n\n\
+             ТАБЛИЦЫ И ФУНКЦИИ:\n  \
+               files (или poler_files)     Паспорта файлов: file_id, origin, rel_path, kind, purpose, size_bytes, summary\n  \
+               fts('<q>'[, fuzzy 0..2])    Поиск по файлам (ZPS2 + BM25, AND/OR/-exclude, кириллица): offset, tf, bm25\n  \
+               units (или poler_units)     Адреса секций внутри файлов (0 копий текста): byte_start, byte_end, epsilon, label, top_key\n  \
+               spans('<q>'[, fuzzy 0..2])  RAG без Attention и чанков: поиск секций внутри файлов + размещение в 64B mmap-линиях\n  \
+               memory_links / assoc_links  Ассоциативная память (slot_line, slot_index, hits, neighbors) поверх .t5a MAP_SHARED\n  \
+               clusters / duplicates       Наведение порядка в хаосе: SimHash-64 LSH находит дубли и темы по всему репо\n  \
+               SLICE() / AST_WINDOW(...)   Ленивое чтение точного байтового диапазона или AST-функции <= 16 КиБ из mmap\n  \
+               SET span_bytes=..., ...     Регуляция нарезки: span_bytes, min/max_span_bytes, max_units_per_file, adaptive_epsilon\n  \
+               CHECKPOINT / REFRESH        MS_SYNC чекпоинт .t5a WAL / принудительная пересборка .t5db\n  \
+               calc('<expr>')              Точные вычисления и решение уравнений (solve)\n  \
+               tables / SHOW TABLES        Статус индексов (raw_bytes vs index_bytes, t5db_bytes)\n  \
+               CREATE TABLE / INSERT INTO  Реляционные таблицы в ОЗУ\n\n\
+             НЮАНСЫ ПРОИЗВОДИТЕЛЬНОСТИ И КЭША (.t5db):\n  \
+               - Одноразовый поиск 1 точного слова без индекса быстрее через `poler search` / `poler grep` (~6-40 мс).\n  \
+               - SQL окупается на JOIN, GROUP BY, BM25-ранжировании, паспортах kind/purpose, fuzzy и AST_WINDOW.\n  \
+               - При первом вызове строится zero-copy mmap-снимок `.t5db` в ~/.local/share/poler/sql_cache/;\n    \
+                 повторные `poler sql` стартуют через mmap, а внутри живого `poler edit` работают за 1-15 мс из RAM.\n  \
+               - Пересборка вручную: `poler sql \"REFRESH\" <ROOT>` или env `POLER_SQL_NO_CACHE=1`.\n  \
+               - Подробный гайд: poler-engine/docs/POLER_SQL_GUIDE.md\n"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let query = &args[0];
+    let mut cmd = json!({ "id": 1, "cmd": "sql", "query": query });
+    if let Some(root) = args.get(1) {
+        cmd["root"] = json!(root);
+    }
+    let mut sess = poler_cli::core::protocol::CoreSession::new();
+    let resp = sess.execute(&cmd, true, None).unwrap_or_else(|| json!({"ok": false}));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp).unwrap_or_else(|_| resp.to_string())
+    );
+    if resp.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
 fn run_edit_cli(args: &[String]) -> ExitCode {
     // Если передан флаг --schema
     if args.iter().any(|a| a == "--schema") {
@@ -1231,6 +1280,10 @@ fn main() -> ExitCode {
             run_scan_cli(&args[2..])
         }
         "edit" => run_edit_cli(&args[2..]),
+        "sql" => {
+            reset_sigpipe_for_cli();
+            run_sql_cli(&args[2..])
+        }
         "view" => {
             reset_sigpipe_for_cli();
             run_view_cli(&args[2..])
