@@ -99,6 +99,18 @@ struct CachedGraph {
     graph: TritProjectGraph,
 }
 
+/// Разделяемый фокус POLER-DB между человеком (GUI/CLI), базой данных и ИИ (MCP).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct DbFocusState {
+    pub active_root: Option<String>,
+    pub span_bytes: Option<u32>,
+    pub max_units_per_file: Option<u32>,
+    pub pinned_unit_ids: Vec<u32>,
+    pub pinned_t5a: Vec<String>,
+    pub last_query: Option<String>,
+    pub last_hits: usize,
+}
+
 /// Единое состояние ядра `poler-edit-core`, используемое в stdio, TCP-мосте, MCP и `--exec`.
 pub struct CoreSession {
     pub docs: Docs,
@@ -133,6 +145,131 @@ pub struct CoreSession {
     pub agent_hub: Option<Arc<AgentHub>>,
     // Фаза 7: UDS Event Plane для живого диффа и перехвата намерений шелла
     pub event_plane: Option<Arc<crate::event_plane::EventPlane>>,
+    // Посредник «Человек ↔ POLER-DB ↔ ИИ»: общий фокус и настройки спан-нарезки
+    pub db_focus: DbFocusState,
+    // Фовеальный кольцевой буфер ориентиров внимания (скроллинг / Outline / правка):
+    // хранит только 8-байтные координаты (file_id, byte_offset) + короткую метку назначения,
+    // непрерывно замещая холодные якоря при переполнении бюджета.
+    foveal_focus: Mutex<FovealFocusStore>,
+}
+
+#[derive(Debug, Clone)]
+struct FovealAnchor {
+    file_id: u32,
+    byte_offset: u32,
+    line: u64,
+    hits: u32,
+    last_used: u64,
+    label: String,
+}
+
+#[derive(Debug)]
+struct FovealFocusStore {
+    max_hot: usize,
+    clock: u64,
+    evicted_total: u64,
+    next_file_id: u32,
+    file_ids: HashMap<String, u32>,
+    anchors: HashMap<(u32, u32), FovealAnchor>,
+}
+
+impl Default for FovealFocusStore {
+    fn default() -> Self {
+        let max_hot = std::env::var("POLER_FOVEAL_MAX_ANCHORS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(4096);
+        Self {
+            max_hot,
+            clock: 0,
+            evicted_total: 0,
+            next_file_id: 1,
+            file_ids: HashMap::new(),
+            anchors: HashMap::new(),
+        }
+    }
+}
+
+impl FovealFocusStore {
+    fn touch(
+        &mut self,
+        path_key: &str,
+        byte_offset: u32,
+        line: u64,
+        label: &str,
+        cap_override: Option<usize>,
+    ) -> Value {
+        self.clock = self.clock.saturating_add(1);
+        let now = self.clock;
+        let cap = cap_override.unwrap_or(self.max_hot).max(1);
+        let file_id = if let Some(&fid) = self.file_ids.get(path_key) {
+            fid
+        } else {
+            let fid = self.next_file_id;
+            self.next_file_id = self.next_file_id.saturating_add(1);
+            self.file_ids.insert(path_key.to_string(), fid);
+            fid
+        };
+
+        let short_label: String = label.trim().chars().take(64).collect();
+        let key = (file_id, byte_offset);
+        let mut evicted_addr: Option<String> = None;
+        let mut replaced = false;
+
+        if let Some(existing) = self.anchors.get_mut(&key) {
+            existing.hits = existing.hits.saturating_add(1);
+            existing.last_used = now;
+            existing.line = line;
+            if !short_label.is_empty() {
+                existing.label = short_label.clone();
+            }
+        } else {
+            while self.anchors.len() >= cap {
+                let victim = self
+                    .anchors
+                    .iter()
+                    .min_by_key(|(_, a)| (a.hits, a.last_used))
+                    .map(|(&k, _)| k);
+                let Some(vk) = victim else {
+                    break;
+                };
+                if let Some(ev) = self.anchors.remove(&vk) {
+                    self.evicted_total = self.evicted_total.saturating_add(1);
+                    evicted_addr = Some(format!("{:04x}:{:08x}", ev.file_id, ev.byte_offset));
+                    replaced = true;
+                }
+            }
+            self.anchors.insert(
+                key,
+                FovealAnchor {
+                    file_id,
+                    byte_offset,
+                    line,
+                    hits: 1,
+                    last_used: now,
+                    label: short_label.clone(),
+                },
+            );
+        }
+
+        let hits = self.anchors.get(&key).map(|a| a.hits).unwrap_or(1);
+        let active = self.anchors.len();
+        json!({
+            "t5a_addr": format!("{file_id:04x}:{byte_offset:08x}"),
+            "file_id": file_id,
+            "byte_offset": byte_offset,
+            "line": line,
+            "label": self.anchors.get(&key).map(|a| a.label.as_str()).unwrap_or(""),
+            "hits": hits,
+            "active_anchors": active,
+            "evicted": self.evicted_total,
+            "evicted_addr": evicted_addr,
+            "replaced": replaced,
+            "l3_bytes": active * 8,
+            "max_anchors": cap,
+        })
+    }
 }
 
 /// Фаза 6.D «AI Chat»: хаб писателей подключённых ИИ-агентов.
@@ -204,6 +341,8 @@ impl CoreSession {
             crystal_source: None,
             engine: None,
             event_plane: None,
+            db_focus: DbFocusState::default(),
+            foveal_focus: Mutex::new(FovealFocusStore::default()),
         }
     }
 
@@ -2055,6 +2194,70 @@ impl CoreSession {
                 }
             }
 
+            "crystal_focus" => {
+                // Фовеальное замещение ориентира при паузе скроллинга / внимании:
+                // хранит только (file_id, byte_offset) + короткую метку назначения (без копий тела).
+                let doc_opt = if v.get("doc").is_some() || v.get("path").is_some() {
+                    self.resolve_or_open_doc(v).ok()
+                } else {
+                    None
+                };
+                let line = v.get("line").and_then(|x| x.as_u64()).unwrap_or(0);
+                let mut byte_offset = v
+                    .get("byte_offset")
+                    .or_else(|| v.get("offset"))
+                    .and_then(|x| x.as_u64())
+                    .map(|u| u.min(u32::MAX as u64) as u32);
+                let mut label = v
+                    .get("label")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mut path_key = v
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+
+                if let Some(doc) = doc_opt {
+                    if let Some(b) = self.docs.map.get_mut(&doc) {
+                        if path_key.is_empty() {
+                            path_key = format!("doc:{doc}");
+                        }
+                        if byte_offset.is_none() {
+                            let off = b.offset_of_line(line).unwrap_or(0);
+                            byte_offset = Some(off.min(u32::MAX as u64) as u32);
+                        }
+                        if label.is_empty() {
+                            if let Ok(sp) = b.read_span(line, 1, 512) {
+                                label = sp.text.lines().next().unwrap_or("").trim().chars().take(64).collect();
+                            }
+                        }
+                    }
+                }
+                if path_key.is_empty() {
+                    return Some(json!({"id": id, "ok": false, "error": "crystal_focus: doc or path required"}));
+                }
+                let cap_override = v
+                    .get("max_anchors")
+                    .and_then(|x| x.as_u64())
+                    .map(|u| u as usize);
+                let info = self.foveal_focus.lock().unwrap().touch(
+                    &path_key,
+                    byte_offset.unwrap_or(0),
+                    line,
+                    &label,
+                    cap_override,
+                );
+                let mut resp = json!({"id": id, "ok": true, "path": path_key});
+                if let (Some(dst), Some(src)) = (resp.as_object_mut(), info.as_object()) {
+                    for (k, val) in src {
+                        dst.insert(k.clone(), val.clone());
+                    }
+                }
+                resp
+            }
+
             // ── Фаза 5+ «Живой движок»: пол демона poler-engine ──
             // Редактор как тонкий терминал: ε-поиск/grep — через живой MCP-гейт
             // демона; дотискание форматов (--pack/--stream-file), листинг архивов,
@@ -2184,6 +2387,88 @@ impl CoreSession {
                 }
             }
 
+            "db_focus_get" => {
+                json!({
+                    "id": id,
+                    "ok": true,
+                    "focus": &self.db_focus,
+                })
+            }
+
+            "db_focus_set" => {
+                if let Some(r) = v.get("active_root").or_else(|| v.get("root")).and_then(|x| x.as_str()) {
+                    let trimmed = r.trim();
+                    self.db_focus.active_root = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+                }
+                let mut set_parts: Vec<String> = Vec::new();
+                if let Some(sb) = v.get("span_bytes").and_then(|x| x.as_u64()) {
+                    let v32 = (sb as u32).max(128);
+                    self.db_focus.span_bytes = Some(v32);
+                    set_parts.push(format!("span_bytes={v32}"));
+                }
+                if let Some(mu) = v.get("max_units_per_file").and_then(|x| x.as_u64()) {
+                    let v32 = (mu as u32).max(1);
+                    self.db_focus.max_units_per_file = Some(v32);
+                    set_parts.push(format!("max_units_per_file={v32}"));
+                }
+                if let Some(arr) = v.get("pinned_unit_ids").and_then(|x| x.as_array()) {
+                    self.db_focus.pinned_unit_ids = arr
+                        .iter()
+                        .filter_map(|x| x.as_u64().map(|u| u as u32))
+                        .collect();
+                }
+                if let Some(arr) = v.get("pinned_t5a").and_then(|x| x.as_array()) {
+                    self.db_focus.pinned_t5a = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect();
+                }
+                // Если span_bytes/max_units_per_file изменились и указан root/engine запущен — синхронизируем движок
+                if !set_parts.is_empty() && self.engine.is_some() {
+                    let sql_cmd = format!("SET {}", set_parts.join(", "));
+                    let mut args = json!({ "query": sql_cmd });
+                    if let Some(ref root) = self.db_focus.active_root {
+                        args["root"] = json!(root);
+                    }
+                    if let Ok(d) = self.engine_daemon_mut() {
+                        let _ = d.tool("poler_sql", args);
+                    }
+                }
+                let ev_root = self.db_focus.active_root.clone().unwrap_or_default();
+                let ev_addrs = self.db_focus.pinned_t5a.clone();
+                if let Some(ref ep) = self.event_plane {
+                    ep.broadcast(crate::event_plane::Event::DbActivity {
+                        op: "focus_set".to_string(),
+                        query: String::new(),
+                        root: ev_root.clone(),
+                        hits: self.db_focus.pinned_unit_ids.len(),
+                        span_bytes: self.db_focus.span_bytes,
+                        max_units_per_file: self.db_focus.max_units_per_file,
+                        top_addresses: ev_addrs.clone(),
+                    });
+                }
+                if let Some(tx) = gui_tx {
+                    let _ = tx.send(
+                        json!({
+                            "ev": "db_activity",
+                            "op": "focus_set",
+                            "query": "",
+                            "root": ev_root,
+                            "hits": self.db_focus.pinned_unit_ids.len(),
+                            "span_bytes": self.db_focus.span_bytes,
+                            "max_units_per_file": self.db_focus.max_units_per_file,
+                            "top_addresses": ev_addrs,
+                        })
+                        .to_string(),
+                    );
+                }
+                json!({
+                    "id": id,
+                    "ok": true,
+                    "focus": &self.db_focus,
+                })
+            }
+
             "engine_sql" | "sql" => {
                 let Some(query) = v.get("query").and_then(|x| x.as_str())
                     .filter(|s| !s.trim().is_empty()) else {
@@ -2191,8 +2476,15 @@ impl CoreSession {
                         "error": "sql: query field is required"}));
                 };
                 let mut args = json!({ "query": query });
-                if let Some(root) = v.get("root").or_else(|| v.get("path")).and_then(|x| x.as_str()) {
+                let root_str = v
+                    .get("root")
+                    .or_else(|| v.get("path"))
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string)
+                    .or_else(|| self.db_focus.active_root.clone());
+                if let Some(ref root) = root_str {
                     args["root"] = json!(root);
+                    self.db_focus.active_root = Some(root.clone());
                 }
                 if let Some(be) = v.get("branch_edits") {
                     args["branch_edits"] = be.clone();
@@ -2216,6 +2508,57 @@ impl CoreSession {
                                 json!({"id": id, "ok": false, "error": msg})
                             } else {
                                 let mut out = r;
+                                let hits = out
+                                    .get("rows")
+                                    .and_then(|x| x.as_array())
+                                    .map(|a| a.len())
+                                    .unwrap_or(0);
+                                let top_addresses = extract_sql_top_addresses(&out, 8);
+                                let stats_sb = out
+                                    .get("stats")
+                                    .and_then(|s| s.get("span_bytes"))
+                                    .and_then(|x| x.as_u64())
+                                    .map(|v| v as u32)
+                                    .or(self.db_focus.span_bytes);
+                                let stats_mu = out
+                                    .get("stats")
+                                    .and_then(|s| s.get("max_units_per_file"))
+                                    .and_then(|x| x.as_u64())
+                                    .map(|v| v as u32)
+                                    .or(self.db_focus.max_units_per_file);
+                                self.db_focus.last_query = Some(query.to_string());
+                                self.db_focus.last_hits = hits;
+                                self.db_focus.span_bytes = stats_sb;
+                                self.db_focus.max_units_per_file = stats_mu;
+                                let ev_root = root_str.unwrap_or_default();
+                                if let Some(ref ep) = self.event_plane {
+                                    ep.broadcast(crate::event_plane::Event::DbActivity {
+                                        op: "sql".to_string(),
+                                        query: query.to_string(),
+                                        root: ev_root.clone(),
+                                        hits,
+                                        span_bytes: stats_sb,
+                                        max_units_per_file: stats_mu,
+                                        top_addresses: top_addresses.clone(),
+                                    });
+                                }
+                                if from_agent {
+                                    if let Some(tx) = gui_tx {
+                                        let _ = tx.send(
+                                            json!({
+                                                "ev": "db_activity",
+                                                "op": "sql",
+                                                "query": query,
+                                                "root": ev_root,
+                                                "hits": hits,
+                                                "span_bytes": stats_sb,
+                                                "max_units_per_file": stats_mu,
+                                                "top_addresses": top_addresses,
+                                            })
+                                            .to_string(),
+                                        );
+                                    }
+                                }
                                 if let Some(obj) = out.as_object_mut() {
                                     obj.remove("is_error");
                                     obj.insert("id".to_string(), json!(id));
@@ -3160,6 +3503,46 @@ fn notify_gui_agent_edit(
             .to_string(),
         );
     }
+}
+
+fn extract_sql_top_addresses(out: &Value, max_items: usize) -> Vec<String> {
+    let Some(cols) = out.get("columns").and_then(|c| c.as_array()) else {
+        return Vec::new();
+    };
+    let Some(rows) = out.get("rows").and_then(|r| r.as_array()) else {
+        return Vec::new();
+    };
+    let idx_of = |names: &[&str]| -> Option<usize> {
+        cols.iter().position(|c| {
+            c.as_str()
+                .map(|s| names.iter().any(|n| s.eq_ignore_ascii_case(n)))
+                .unwrap_or(false)
+        })
+    };
+    let path_idx = idx_of(&["rel_path", "path", "canonical_path", "origin_rel_path"]);
+    let line_idx = idx_of(&["line_start", "line"]);
+    let off_idx = idx_of(&["byte_start", "start", "offset"]);
+    let t5a_idx = idx_of(&["t5a_addr", "t5a"]);
+    let mut addrs = Vec::new();
+    for row in rows.iter().take(max_items) {
+        let Some(arr) = row.as_array() else { continue };
+        let path = path_idx.and_then(|i| arr.get(i)).and_then(|v| v.as_str()).unwrap_or("");
+        let line = line_idx.and_then(|i| arr.get(i)).and_then(|v| v.as_u64());
+        let off = off_idx.and_then(|i| arr.get(i)).and_then(|v| v.as_u64());
+        let t5a = t5a_idx.and_then(|i| arr.get(i)).and_then(|v| v.as_str());
+        let formatted = match (path.is_empty(), line, off, t5a) {
+            (false, Some(l), _, Some(t)) => format!("{path}:{l}@{t}"),
+            (false, Some(l), _, None) => format!("{path}:{l}"),
+            (false, None, Some(o), _) => format!("{path}+{o}"),
+            (false, None, None, _) => path.to_string(),
+            (true, _, _, Some(t)) => t.to_string(),
+            _ => continue,
+        };
+        if !addrs.contains(&formatted) {
+            addrs.push(formatted);
+        }
+    }
+    addrs
 }
 
 fn open_buffer_for_path(path: &Path) -> io::Result<PolerBuffer> {
@@ -4383,6 +4766,47 @@ mod tests {
         assert_eq!(r7["ok"], false, "порча тела ловится SHA-256");
     }
 
+    #[test]
+    fn crystal_focus_foveal_scroll_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let p_doc = dir.path().join("scroll_test.md");
+        std::fs::write(&p_doc, "line 0 alpha\nline 1 beta\nline 2 gamma\nline 3 delta\n").unwrap();
+        let mut sess = CoreSession::new();
+        let f1 = sess
+            .execute(
+                &json!({"id": 1, "cmd": "crystal_focus", "path": p_doc.display().to_string(), "line": 0, "max_anchors": 2}),
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(f1["ok"], true);
+        assert_eq!(f1["active_anchors"], 1);
+        // Прогреваем line 0 повторно, чтобы line 1 стал самым холодным при вытеснении
+        let _ = sess.execute(
+            &json!({"id": 2, "cmd": "crystal_focus", "path": p_doc.display().to_string(), "line": 0, "max_anchors": 2}),
+            false,
+            None,
+        );
+        let f2 = sess
+            .execute(
+                &json!({"id": 3, "cmd": "crystal_focus", "path": p_doc.display().to_string(), "line": 1, "max_anchors": 2}),
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(f2["active_anchors"], 2);
+        let f3 = sess
+            .execute(
+                &json!({"id": 4, "cmd": "crystal_focus", "path": p_doc.display().to_string(), "line": 2, "max_anchors": 2}),
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(f3["active_anchors"], 2);
+        assert_eq!(f3["replaced"], true);
+        assert_eq!(f3["evicted"], 1);
+    }
+
     /// Phase 5++.A (глава 4 плана v2.0): engine_daemon_start/stop —
     /// управление демоном из панели; события engine_daemon up/down летят
     /// в канал GUI; engine_status отдаёт расширенный блок (port, rss_bytes,
@@ -4587,5 +5011,41 @@ mod tests {
         assert_eq!(r2["id"], 102);
         assert_eq!(r2["ok"], false);
         assert_eq!(r2["error"], "unknown command: bogus");
+    }
+
+    #[test]
+    fn db_focus_set_get_and_gui_activity_event() {
+        let (tx, rx) = mpsc::channel::<String>();
+        let mut sess = CoreSession::new();
+        let res = sess
+            .execute(
+                &json!({
+                    "id": 201,
+                    "cmd": "db_focus_set",
+                    "active_root": "/tmp/demo_repo",
+                    "span_bytes": 1024,
+                    "max_units_per_file": 32,
+                    "pinned_unit_ids": [3, 7],
+                    "pinned_t5a": ["0001:00000120"]
+                }),
+                false,
+                Some(&tx),
+            )
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["focus"]["active_root"], "/tmp/demo_repo");
+        assert_eq!(res["focus"]["span_bytes"], 1024);
+        assert_eq!(res["focus"]["max_units_per_file"], 32);
+
+        let get_res = sess
+            .execute(&json!({"id": 202, "cmd": "db_focus_get"}), true, None)
+            .unwrap();
+        assert_eq!(get_res["focus"]["pinned_unit_ids"], json!([3, 7]));
+
+        let ev: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ev["ev"], "db_activity");
+        assert_eq!(ev["op"], "focus_set");
+        assert_eq!(ev["root"], "/tmp/demo_repo");
+        assert_eq!(ev["hits"], 2);
     }
 }

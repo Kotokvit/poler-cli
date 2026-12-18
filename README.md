@@ -23,7 +23,7 @@ brew install Kotokvit/tap/poler
 ```
 
 ### Prebuilt Binaries & Cargo
-Prebuilt statically linked binaries for Linux (x86_64), macOS (Apple Silicon), and Windows are available on [GitHub Releases](https://github.com/Kotokvit/poler-cli/releases/tag/v0.100.0).
+Prebuilt statically linked binaries for Linux (x86_64), macOS (Apple Silicon), and Windows are available on [GitHub Releases](https://github.com/Kotokvit/poler-cli/releases/tag/v1.0.0).
 ```bash
 cargo install poler-cli
 ```
@@ -173,7 +173,26 @@ Exposes 39 agentic tools over standard input/output:
 poler mcp
 ```
 
-### 7. `poler schema` — Complete Self-Documenting Manifest
+### 7. `poler curate`, `poler sql`, `poler cache/freeze/hydrate`, `poler dedup`, `poler status` — POLER-DB & Topic Sharding
+Organize messy multi-root directories and documents (`.pdf`, `.docx`, `.epub`, `.odt`, code) into clean topic `.t5db` databases, inspect `t5a` address nodes, migrate shards between hot cache and `.tar.poler` archives, and review non-destructive deduplication plans:
+```bash
+# Curate directories using custom TOML topic rules
+poler curate ./docs ./src --topics topics.toml --out ./curated_dbs --table --lang en
+
+# Run zero-copy POLER-DB SQL queries over .t5db / directories
+poler sql "SELECT unit_id, rel_path, line_start, t5a_addr, epsilon FROM units ORDER BY epsilon DESC LIMIT 20" ./src --table
+
+# Freeze inactive shard to .tar.poler and hydrate back without re-scanning source files
+poler cache ./src --table
+poler freeze ./src --table
+poler hydrate ./src --table
+
+# Inspect deduplication plan and DB health
+poler dedup ./docs --table
+poler status ./src --json
+```
+
+### 8. `poler schema` — Complete Self-Documenting Manifest
 Outputs machine-readable documentation of all CLI subcommands and capabilities:
 ```bash
 poler schema
@@ -214,9 +233,9 @@ ln -s ~/.local/bin/poler ~/.local/bin/poler-edit-core
 
 ---
 
-## 🔒 Agent API & Contract Freeze (v0.98.x → v1.0 Guarantee)
+## 🔒 Agent API & Contract Stability (v1.0.0)
 
-To provide rock-solid predictability for AI agents, LLM pipelines, and IDE integrations building on `poler`, the core contract is **formally frozen** and guaranteed backward-compatible until `v1.0.0`:
+The `v1.0.0` release stabilizes the agent and editor contract across the entire POLER suite (`poler`, `poler-engine`, `poler-edit`):
 
 1. **Process Exit Codes (0–5):**
    * `0` (`SUCCESS`), `1` (`GENERAL_ERROR`), `2` (`USAGE_ERROR`), `3` (`NOT_FOUND`), `4` (`AMBIGUOUS_MATCH`), `5` (`SYNTAX_BROKEN` with atomic rollback).

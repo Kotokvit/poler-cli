@@ -40,7 +40,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -125,9 +125,9 @@ pub fn find_engine_bin() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    // 2) PATH (семантика which; PATH обычно содержит ~/.local/bin).
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
+    // 2) Рядом с текущим бинарником (установленный комплект ~/.local/bin, /usr/bin или портативный бандл).
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
             let cand = dir.join("poler-engine");
             if cand.is_file() {
                 return Some(cand);
@@ -139,6 +139,15 @@ pub fn find_engine_bin() -> Option<PathBuf> {
         let cand = PathBuf::from(&home).join(".local").join("bin").join("poler-engine");
         if cand.is_file() {
             return Some(cand);
+        }
+    }
+    // 4) PATH (резервный системный поиск, если не найдено в комплекте/~/.local/bin).
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let cand = dir.join("poler-engine");
+            if cand.is_file() {
+                return Some(cand);
+            }
         }
     }
     // 4) Вендоренная копия в монорепо редактора: core/../poler-engine/target/...
@@ -310,6 +319,430 @@ fn generate_token() -> String {
     out
 }
 
+/// Обратная MCP-шина хоста (poler-cli → по запросу poler-engine):
+/// отдаёт извлечённый текст бинарных контейнеров (`.pdf/.docx/.epub/.fb2/.odt/.rtf/.mobi`)
+/// через [`super::extractor`] и профиль ε-энергии/пиков `saccade`/`scroll` поверх `mmap`
+/// Piece-Table ([`super::buffer::PolerBuffer`] + [`super::search::line_energy_profile`]),
+/// чтобы `poler-engine` не дублировал парсеры и не тащил лишние крейты.
+pub struct HostMcpBus {
+    pub port: u16,
+    pub token: String,
+    stop: Arc<AtomicBool>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+type ExtractCache = Mutex<Vec<(PathBuf, u64, u64, Arc<String>)>>;
+
+impl HostMcpBus {
+    pub fn start() -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("host_mcp bind: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("host_mcp local_addr: {e}"))?
+            .port();
+        let token = generate_token();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cache = Arc::new(ExtractCache::new(Vec::new()));
+
+        let (tx, rx) = std::sync::mpsc::channel::<TcpStream>();
+        let rx = Arc::new(Mutex::new(rx));
+        let mut handles = Vec::with_capacity(7);
+
+        // Пул воркеров (6 потоков): параллельные запросы Rayon из CURATE не блокируются за 1 медленным PDF
+        for w in 0..6usize {
+            let rx_w = Arc::clone(&rx);
+            let tok_w = token.clone();
+            let cache_w = Arc::clone(&cache);
+            let stop_w = Arc::clone(&stop);
+            if let Ok(wh) = std::thread::Builder::new()
+                .name(format!("poler-host-mcp-{w}"))
+                .spawn(move || loop {
+                    let msg = {
+                        let guard = rx_w.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    let Ok(mut stream) = msg else {
+                        break;
+                    };
+                    if stop_w.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                    handle_host_mcp_conn(&mut stream, &tok_w, &cache_w);
+                })
+            {
+                handles.push(wh);
+            }
+        }
+
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("poler-host-mcp-accept".into())
+            .spawn(move || {
+                for conn in listener.incoming() {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(stream) = conn else {
+                        continue;
+                    };
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if tx.send(stream).is_err() {
+                        break;
+                    }
+                }
+                drop(tx);
+            })
+            .map_err(|e| format!("host_mcp spawn: {e}"))?;
+        handles.push(handle);
+
+        Ok(Self {
+            port,
+            token,
+            stop,
+            handles,
+        })
+    }
+
+    pub fn addr(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    pub fn shutdown(&mut self) {
+        if !self.stop.swap(true, Ordering::SeqCst) {
+            // Пробуждаем accept() loopback-подключением.
+            let _ = TcpStream::connect(self.addr());
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for HostMcpBus {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn const_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn write_http_json(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn handle_host_mcp_conn(stream: &mut TcpStream, expected_token: &str, cache: &ExtractCache) {
+    let mut buf = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = memchr::memmem::find(&buf, b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 32 * 1024 {
+            write_http_json(stream, 400, "Bad Request", r#"{"error":"header too large"}"#);
+            return;
+        }
+        let Ok(n) = stream.read(&mut chunk) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let first_line = head.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    if method == "GET" && path == "/health" {
+        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    let mut auth_tok: Option<&str> = None;
+    let mut content_len: usize = 0;
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if kl == "authorization" {
+                if let Some(rest) = val.strip_prefix("Bearer ").or_else(|| val.strip_prefix("bearer ")) {
+                    auth_tok = Some(rest.trim());
+                }
+            } else if kl == "content-length" {
+                content_len = val.parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+
+    if !auth_tok.map(|t| const_time_eq(t, expected_token)).unwrap_or(false) {
+        write_http_json(stream, 401, "Unauthorized", r#"{"error":"unauthorized"}"#);
+        return;
+    }
+    if content_len > 8 * 1024 * 1024 {
+        write_http_json(stream, 413, "Payload Too Large", r#"{"error":"too large"}"#);
+        return;
+    }
+    while buf.len() < header_end + content_len {
+        let Ok(n) = stream.read(&mut chunk) else {
+            return;
+        };
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    if buf.len() < header_end + content_len {
+        write_http_json(stream, 400, "Bad Request", r#"{"error":"truncated body"}"#);
+        return;
+    }
+
+    let req: Value = match serde_json::from_slice(&buf[header_end..header_end + content_len]) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = json!({"jsonrpc":"2.0","id":Value::Null,"error":{"code":-32700,"message":e.to_string()}});
+            write_http_json(stream, 200, "OK", &msg.to_string());
+            return;
+        }
+    };
+    let rpc_id = req.get("id").cloned().unwrap_or(json!(1));
+    let rpc_method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let resp = match rpc_method {
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "tools": [
+                    { "name": "poler_extract_text", "description": "Extract clean UTF-8 text from PDF/DOCX/EPUB/FB2/ODT/RTF/MOBI" },
+                    { "name": "poler_mmap_energy_profile", "description": "Compute zero-copy mmap line_energy_profile, saccade ε-peaks and outline" }
+                ]
+            }
+        }),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match host_tool_call(name, &args, cache) {
+                Ok(payload) => json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": payload.to_string() }],
+                        "isError": false
+                    }
+                }),
+                Err(err) => json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": err }],
+                        "isError": true
+                    }
+                }),
+            }
+        }
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": { "code": -32601, "message": format!("unknown method: {other}") }
+        }),
+    };
+    write_http_json(stream, 200, "OK", &resp.to_string());
+}
+
+fn compute_mmap_energy_entry(path: &Path, max_peaks: usize) -> Result<Value, String> {
+    let mut buf = super::buffer::PolerBuffer::open(path)
+        .map_err(|e| format!("mmap open {}: {e}", path.display()))?;
+    let snap = buf.snapshot();
+    let prof = super::search::line_energy_profile(&snap);
+    let total_lines = prof.len() as u64;
+    let mean_energy = if prof.is_empty() {
+        0.0
+    } else {
+        prof.iter().map(|&x| f64::from(x)).sum::<f64>() / (prof.len() as f64)
+    };
+
+    let mut raw_peaks = super::search::energy_peaks(&prof);
+    raw_peaks.sort_by(|a, b| b.eps.total_cmp(&a.eps).then_with(|| a.line.cmp(&b.line)));
+    raw_peaks.truncate(max_peaks);
+
+    let mut peaks_json = Vec::with_capacity(raw_peaks.len());
+    for pk in raw_peaks {
+        let byte_offset = buf.offset_of_line(pk.line).unwrap_or(0);
+        let preview = buf
+            .viewport(pk.line, 1)
+            .ok()
+            .and_then(|mut v| v.pop())
+            .map(|l| {
+                let t = l.text.trim();
+                t.chars().take(120).collect::<String>()
+            })
+            .unwrap_or_default();
+        peaks_json.push(json!({
+            "line": pk.line + 1,
+            "byte_offset": byte_offset,
+            "energy": (pk.eps * 1000.0).round() / 1000.0,
+            "preview": preview,
+        }));
+    }
+
+    let cap = (buf.total_len() as usize).min(4 << 20);
+    let outline_bytes = buf.read_range(0, cap);
+    let outline = super::trit_syntax::extract_outline_from_bytes(&outline_bytes, Some(path));
+    let outline_json: Vec<Value> = outline
+        .into_iter()
+        .take(max_peaks * 2)
+        .map(|it| {
+            let byte_offset = buf.offset_of_line(it.line).unwrap_or(0);
+            json!({
+                "line": it.line + 1,
+                "end_line": it.end_line + 1,
+                "byte_offset": byte_offset,
+                "name": it.name,
+                "kind": it.kind,
+                "level": it.level,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "ok": true,
+        "path": path.display().to_string(),
+        "lines": total_lines,
+        "total_bytes": buf.total_len(),
+        "mean_energy": (mean_energy * 1000.0).round() / 1000.0,
+        "peaks": peaks_json,
+        "outline": outline_json,
+    }))
+}
+
+fn host_tool_call(name: &str, args: &Value, cache: &ExtractCache) -> Result<Value, String> {
+    match name {
+        "poler_extract_text" => {
+            let path_str = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("path обязателен")?;
+            let path = Path::new(path_str);
+            if !super::extractor::is_extractable_format(path) {
+                return Ok(json!({ "ok": true, "extracted": false, "path": path_str, "text": Value::Null }));
+            }
+            let meta = std::fs::metadata(path).map_err(|e| format!("stat {path_str}: {e}"))?;
+            let size = meta.len();
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+
+            {
+                let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, cs, cm, txt)) = guard
+                    .iter()
+                    .find(|(p, cs, cm, _)| p == path && *cs == size && *cm == mtime_ns)
+                {
+                    let _ = (cs, cm);
+                    return Ok(json!({
+                        "ok": true,
+                        "extracted": true,
+                        "cached": true,
+                        "path": path_str,
+                        "text": txt.as_str(),
+                    }));
+                }
+            }
+
+            let extracted = super::extractor::extract_text(path)
+                .map_err(|e| format!("extract {path_str}: {e}"))?;
+            match extracted {
+                Some(text) => {
+                    let arc = Arc::new(text);
+                    if arc.len() <= 8 * 1024 * 1024 {
+                        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.retain(|(p, _, _, _)| p != path);
+                        if guard.len() >= 16 {
+                            guard.remove(0);
+                        }
+                        guard.push((path.to_path_buf(), size, mtime_ns, Arc::clone(&arc)));
+                    }
+                    Ok(json!({
+                        "ok": true,
+                        "extracted": true,
+                        "cached": false,
+                        "path": path_str,
+                        "text": arc.as_str(),
+                    }))
+                }
+                None => Ok(json!({ "ok": true, "extracted": false, "path": path_str, "text": Value::Null })),
+            }
+        }
+        "poler_mmap_energy_profile" => {
+            use rayon::prelude::*;
+            let max_peaks = args
+                .get("max_peaks")
+                .and_then(Value::as_u64)
+                .unwrap_or(24)
+                .clamp(1, 200) as usize;
+            if let Some(arr) = args.get("paths").and_then(Value::as_array) {
+                let mut paths: Vec<String> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                paths.sort();
+                paths.dedup();
+                let entries: Vec<(String, Value)> = paths
+                    .par_iter()
+                    .filter_map(|p| {
+                        compute_mmap_energy_entry(Path::new(p), max_peaks)
+                            .ok()
+                            .map(|v| (p.clone(), v))
+                    })
+                    .collect();
+                let mut map = serde_json::Map::with_capacity(entries.len());
+                for (p, v) in entries {
+                    map.insert(p, v);
+                }
+                Ok(json!({ "ok": true, "results": map }))
+            } else {
+                let path_str = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or("path или paths обязателен")?;
+                compute_mmap_energy_entry(Path::new(path_str), max_peaks)
+            }
+        }
+        other => Err(format!("неизвестный инструмент host MCP: {other}")),
+    }
+}
+
 /// Живой демон poler-engine (MCP over HTTP на loopback).
 ///
 /// Phase 5++.A: демон НАБЛЮДАЕМ — счётчики запросов/латентности гейта,
@@ -323,6 +756,7 @@ pub struct EngineDaemon {
     pub version: String,
     pub port: u16,
     pub token: String,
+    host_bus: Option<HostMcpBus>,
     started: Instant,
     /// Запросов через гейт (JSON-RPC call).
     requests: AtomicU64,
@@ -345,6 +779,7 @@ impl EngineDaemon {
         let version = engine_version(&bin)?;
         let port = free_port()?;
         let token = generate_token();
+        let host_bus = HostMcpBus::start().ok();
         let mut cmd = Command::new(&bin);
         cmd.args([
             "--mcp-http",
@@ -360,6 +795,10 @@ impl EngineDaemon {
         // (loopback + случайный токен), path-jail снимаем осознанно —
         // см. док-комментарий модуля.
         cmd.env("POLER_MCP_ALLOW_ANY_PATH", "1");
+        if let Some(ref hb) = host_bus {
+            cmd.env("POLER_HOST_MCP_ADDR", hb.addr());
+            cmd.env("POLER_HOST_MCP_TOKEN", &hb.token);
+        }
         #[cfg(target_os = "linux")]
         unsafe {
             use std::os::unix::process::CommandExt;
@@ -401,6 +840,7 @@ impl EngineDaemon {
             version,
             port,
             token,
+            host_bus,
             started: Instant::now(),
             requests: AtomicU64::new(0),
             last_latency_ms: AtomicU64::new(0),
@@ -489,6 +929,9 @@ impl EngineDaemon {
     pub fn stop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(ref mut hb) = self.host_bus {
+            hb.shutdown();
+        }
     }
 
     /// Phase 5++.A: полный статус-блок демона для engine_status
@@ -498,6 +941,7 @@ impl EngineDaemon {
             "running": true,
             "addr": self.addr(),
             "port": self.port,
+            "host_mcp_port": self.host_bus.as_ref().map(|b| b.port),
             "pid": self.pid(),
             "uptime_secs": self.uptime_secs(),
             "daemon_version": self.version,
@@ -574,6 +1018,9 @@ impl Drop for EngineDaemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(ref mut hb) = self.host_bus {
+            hb.shutdown();
+        }
     }
 }
 
@@ -808,6 +1255,103 @@ mod tests {
         assert_eq!(found, Some(fake));
     }
 
+    #[test]
+    fn host_mcp_bus_serves_mmap_energy_and_extractor() {
+        let mut bus = HostMcpBus::start().expect("host mcp start");
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Проверка Bearer-защиты (чужой токен -> 401)
+        let bad_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+        let bad_req = build_post_mcp("wrong_token", bad_body);
+        let (st_bad, _) = http_roundtrip(&bus.addr(), &bad_req).unwrap();
+        assert_eq!(st_bad, 401);
+
+        // 2. mmap-профиль энергии (saccade / energy_peaks / outline)
+        let code_path = dir.path().join("sample.rs");
+        std::fs::write(
+            &code_path,
+            "pub fn compute_consensus_quorum(epoch: u64, votes: &[u64]) -> bool {\n    let sum: u64 = votes.iter().sum();\n    sum > epoch\n}\n\npub fn unused() {}\n",
+        )
+        .unwrap();
+        let call_prof = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "poler_mmap_energy_profile",
+                "arguments": { "path": code_path, "max_peaks": 8 }
+            }
+        })
+        .to_string();
+        let (st1, resp1) = http_roundtrip(&bus.addr(), &build_post_mcp(&bus.token, &call_prof)).unwrap();
+        assert_eq!(st1, 200);
+        let v1: Value = serde_json::from_str(&resp1).unwrap();
+        let txt1 = v1["result"]["content"][0]["text"].as_str().unwrap();
+        let payload1: Value = serde_json::from_str(txt1).unwrap();
+        assert_eq!(payload1["ok"], true);
+        assert!(payload1["lines"].as_u64().unwrap() >= 5);
+        assert!(!payload1["peaks"].as_array().unwrap().is_empty());
+        assert!(!payload1["outline"].as_array().unwrap().is_empty());
+
+        // 2b. Batch-режим: "paths": [...] за один HTTP-раундтрип
+        let call_batch = json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "poler_mmap_energy_profile",
+                "arguments": { "paths": [code_path], "max_peaks": 4 }
+            }
+        })
+        .to_string();
+        let (st_b, resp_b) = http_roundtrip(&bus.addr(), &build_post_mcp(&bus.token, &call_batch)).unwrap();
+        assert_eq!(st_b, 200);
+        let vb: Value = serde_json::from_str(&resp_b).unwrap();
+        let pb: Value = serde_json::from_str(vb["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(pb["ok"], true);
+        let key = code_path.display().to_string();
+        assert!(pb["results"][&key]["lines"].as_u64().unwrap() >= 5);
+
+        // 3. Контейнер DOCX через extractor::extract_text (+ кэш на 2-м вызове)
+        let docx_path = dir.path().join("protocol.docx");
+        {
+            let f = std::fs::File::create(&docx_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("word/document.xml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zw,
+                br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Ledger Settlement Specification via MCP Bus</w:t></w:r></w:p></w:body></w:document>"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let call_ext = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "poler_extract_text",
+                "arguments": { "path": docx_path }
+            }
+        })
+        .to_string();
+        let (st2, resp2) = http_roundtrip(&bus.addr(), &build_post_mcp(&bus.token, &call_ext)).unwrap();
+        assert_eq!(st2, 200);
+        let v2: Value = serde_json::from_str(&resp2).unwrap();
+        let p2: Value = serde_json::from_str(v2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(p2["extracted"], true);
+        assert_eq!(p2["cached"], false);
+        assert!(p2["text"].as_str().unwrap().contains("Ledger Settlement Specification via MCP Bus"));
+
+        let (_st3, resp3) = http_roundtrip(&bus.addr(), &build_post_mcp(&bus.token, &call_ext)).unwrap();
+        let v3: Value = serde_json::from_str(&resp3).unwrap();
+        let p3: Value = serde_json::from_str(v3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(p3["cached"], true);
+
+        bus.shutdown();
+    }
+
     // ── Интеграционные: требуют живой бинарь poler-engine ──
 
     #[test]
@@ -868,7 +1412,6 @@ mod tests {
         let tarball = dir.path().join("corpus.tar.gz");
         let tar_out = dir.path().join("corpus.poler");
         let tgz = {
-            use std::io::Write as _;
             // Простейший gzip-заголовок не соберёшь руками честно — используем
             // системный tar (Linux CI). Фолбек: tar без сжатия (.tar) — тоже контейнер.
             let status = Command::new("tar")

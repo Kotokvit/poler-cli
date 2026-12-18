@@ -113,6 +113,15 @@ pub enum Event {
         path: String,
         hash: String,
     },
+    DbActivity {
+        op: String,
+        query: String,
+        root: String,
+        hits: usize,
+        span_bytes: Option<u32>,
+        max_units_per_file: Option<u32>,
+        top_addresses: Vec<String>,
+    },
     Gap {
         from_seq: u64,
         to_seq: u64,

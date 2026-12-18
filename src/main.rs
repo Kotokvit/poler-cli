@@ -175,7 +175,13 @@ fn print_help() {
            poler grep \"<PATTERN>\" [PATH] [flags]    Streaming project grep with .gitignore awareness\n  \
            poler scan <PATH> -q \"<QUERY>\" [flags]   Topographic resonance search: full scenes, eps-density, R(t), K-hop graph (ai-json|md|simple)\n  \
            poler edit [PATH]                       Launch stdio JSON-RPC editor core for IDEs and agents\n  \
-           poler sql \"<QUERY>\" [ROOT]              Run POLER-DB SQL via poler edit -> engine_gate (provenance, ZPS2, AST)\n  \
+           poler sql \"<QUERY>\" [ROOT] [--table]    Run POLER-DB SQL (provenance, ZPS2, graph/nodes, PLAN, SLICE)\n  \
+           poler cache [ROOT] [--table|--json]     Show POLER-DB cache budget, active .t5db & frozen .tar.poler shards\n  \
+           poler freeze [ROOT] [--to VAULT]        Pack .t5db + .assoc.t5a shard into .tar.poler & free hot cache\n  \
+           poler hydrate [ROOT_OR_HEX] [--from V]  Restore frozen .tar.poler shard into cache/RAM (0 source scan)\n  \
+           poler curate <DIR1> [DIR2...] [--topics F] [--out D] Curate messy folders into clean topic .t5db databases by ε importance\n  \
+           poler status [ROOT] [--table|--json]    Inspect POLER-DB zero-copy index, .t5db cache & SpanConfig\n  \
+           poler dedup [ROOT] [--table|--json]     Show non-destructive DEDUP_PLAN across files\n  \
            poler view <PATH> [--lines A..B] [--json] Instant viewer for text, 40GB logs, DOCX, EPUB, PDF\n  \
            poler patch <PATH> <OLD> <NEW> [flags]  Atomic surgical replacement (--dry-run, --diff, --json, --entry)\n  \
            poler diff <PATH>                       Show diff of unsaved Piece-Table modifications\n  \
@@ -201,7 +207,7 @@ fn print_editor_schema() {
             "piece_table_surgery": ["replace_match", "insert_at", "delete", "append", "stream", "apply_batch", "apply_diff", "piece_diff", "fork_doc", "merge_fork", "verify_syntax"],
             "vfs_archive_surgery_docx_epub_odt_zip": ["vfs_list", "vfs_read", "vfs_open", "vfs_save", "vfs_write", "vfs_delete", "vfs_dirty", "vfs_flush", "vfs_discard"],
             "pdf_surgery": ["pdf_replace", "pdf_save", "extract_doc"],
-            "scratchpad_and_crystal": ["scratch_put", "scratch_get", "scratch_list", "scratch_discard", "scratch_apply", "crystal_note", "crystal_assoc", "crystal_stats", "crystal_load", "crystal_save"],
+            "scratchpad_and_crystal": ["scratch_put", "scratch_get", "scratch_list", "scratch_discard", "scratch_apply", "crystal_focus", "crystal_note", "crystal_assoc", "crystal_stats", "crystal_load", "crystal_save"],
             "engine_integration": ["silicon_info", "symbol_bench", "engine_status", "engine_search", "engine_grep", "engine_pack", "engine_squeeze", "engine_archive_ls", "engine_impact", "engine_crystal_ingest"]
         },
         "invariants": {
@@ -1131,52 +1137,228 @@ fn run_diff_cli(args: &[String]) -> ExitCode {
     }
 }
 
-fn run_sql_cli(args: &[String]) -> ExitCode {
-    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
-        println!(
-            "poler sql — Суверенный SQL POLER-DB через мост poler edit -> poler-engine (ZPS2 + BM25 + AST + Calc)\n\n\
-             USAGE:\n  \
-               poler sql \"<SQL_QUERY>\" [ROOT]\n  \
-               echo '{{\"id\":1,\"cmd\":\"sql\",\"root\":\"<ROOT>\",\"query\":\"...\"}}' | poler-edit-core\n\n\
-             ТАБЛИЦЫ И ФУНКЦИИ:\n  \
-               files (или poler_files)     Паспорта файлов: file_id, origin, rel_path, kind, purpose, size_bytes, summary\n  \
-               fts('<q>'[, fuzzy 0..2])    Поиск по файлам (ZPS2 + BM25, AND/OR/-exclude, кириллица): offset, tf, bm25\n  \
-               units (или poler_units)     Адреса секций внутри файлов (0 копий текста): byte_start, byte_end, epsilon, label, top_key\n  \
-               spans('<q>'[, fuzzy 0..2])  RAG без Attention и чанков: поиск секций внутри файлов + размещение в 64B mmap-линиях\n  \
-               memory_links / assoc_links  Ассоциативная память (slot_line, slot_index, hits, neighbors) поверх .t5a MAP_SHARED\n  \
-               clusters / duplicates       Наведение порядка в хаосе: SimHash-64 LSH находит дубли и темы по всему репо\n  \
-               SLICE() / AST_WINDOW(...)   Ленивое чтение точного байтового диапазона или AST-функции <= 16 КиБ из mmap\n  \
-               SET span_bytes=..., ...     Регуляция нарезки: span_bytes, min/max_span_bytes, max_units_per_file, adaptive_epsilon\n  \
-               CHECKPOINT / REFRESH        MS_SYNC чекпоинт .t5a WAL / принудительная пересборка .t5db\n  \
-               calc('<expr>')              Точные вычисления и решение уравнений (solve)\n  \
-               tables / SHOW TABLES        Статус индексов (raw_bytes vs index_bytes, t5db_bytes)\n  \
-               CREATE TABLE / INSERT INTO  Реляционные таблицы в ОЗУ\n\n\
-             НЮАНСЫ ПРОИЗВОДИТЕЛЬНОСТИ И КЭША (.t5db):\n  \
-               - Одноразовый поиск 1 точного слова без индекса быстрее через `poler search` / `poler grep` (~6-40 мс).\n  \
-               - SQL окупается на JOIN, GROUP BY, BM25-ранжировании, паспортах kind/purpose, fuzzy и AST_WINDOW.\n  \
-               - При первом вызове строится zero-copy mmap-снимок `.t5db` в ~/.local/share/poler/sql_cache/;\n    \
-                 повторные `poler sql` стартуют через mmap, а внутри живого `poler edit` работают за 1-15 мс из RAM.\n  \
-               - Пересборка вручную: `poler sql \"REFRESH\" <ROOT>` или env `POLER_SQL_NO_CACHE=1`.\n  \
-               - Подробный гайд: poler-engine/docs/POLER_SQL_GUIDE.md\n"
-        );
-        return ExitCode::SUCCESS;
-    }
-    let query = &args[0];
+fn run_sql_exec(query: &str, root: Option<&str>, force_table: Option<bool>, lang: poler_cli::i18n::Lang) -> ExitCode {
     let mut cmd = json!({ "id": 1, "cmd": "sql", "query": query });
-    if let Some(root) = args.get(1) {
-        cmd["root"] = json!(root);
+    if let Some(r) = root {
+        cmd["root"] = json!(r);
     }
     let mut sess = poler_cli::core::protocol::CoreSession::new();
     let resp = sess.execute(&cmd, true, None).unwrap_or_else(|| json!({"ok": false}));
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&resp).unwrap_or_else(|_| resp.to_string())
-    );
+    let use_table = force_table.unwrap_or_else(|| std::io::stdout().is_terminal());
+    if use_table {
+        print!("{}", poler_cli::i18n::render_sql_table(lang, &resp));
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).unwrap_or_else(|_| resp.to_string())
+        );
+    }
     if resp.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
     }
+}
+
+fn strip_output_flags(args: &[String]) -> (poler_cli::i18n::Lang, Option<bool>, Vec<String>) {
+    let (lang, no_lang) = poler_cli::i18n::parse_lang_and_strip(args);
+    let mut force_table: Option<bool> = None;
+    let mut pos = Vec::new();
+    for a in no_lang {
+        match a.as_str() {
+            "--table" | "-t" => force_table = Some(true),
+            "--json" | "-j" => force_table = Some(false),
+            _ => pos.push(a),
+        }
+    }
+    (lang, force_table, pos)
+}
+
+fn run_sql_cli(args: &[String]) -> ExitCode {
+    let (lang, force_table, pos) = strip_output_flags(args);
+    if pos.is_empty() || pos[0] == "--help" || pos[0] == "-h" {
+        println!(
+            "{}\n\n\
+             poler sql — Суверенный SQL POLER-DB через мост poler edit -> poler-engine (ZPS2 + BM25 + AST + Graph + Calc)\n\n\
+             USAGE:\n  \
+               poler sql \"<SQL_QUERY>\" [ROOT] [--table|--json] [--lang uk|ru|en|zh]\n  \
+               echo '{{\"id\":1,\"cmd\":\"sql\",\"root\":\"<ROOT>\",\"query\":\"...\"}}' | poler-edit-core\n\n\
+             ТАБЛИЦЫ И ФУНКЦИИ:\n  \
+               files / fts('<q>'[,0..2])   Паспорта файлов и FTS (ZPS2 + BM25): offset, tf, bm25\n  \
+               units / spans('<q>'[,0..2]) Секции-адреса (0 копий текста): line_start, byte_start..byte_end, epsilon, t5a_addr\n  \
+               nodes / edges / graph('<q>') Нодовый граф t5a-адресов + спектральные метрики omega_conf / spectral_radius\n  \
+               paradoxes                   Детектор темпоральных/причинных парадоксов поверх адресов\n  \
+               PLAN '<тема>' [LIMIT N]     Нодовый план по теме с точными адресами rel_path:line_start и обрезанным snippet\n  \
+               memory_links / neighbors(id) Ассоциативная память 64B mmap-линий (.assoc.t5a)\n  \
+               clusters / DEDUP_PLAN       Наведение порядка (SimHash-64 LSH) + план дедупликации без правки файлов\n  \
+               SLICE() / AST_WINDOW(...)   Ленивое чтение спана или AST-окна <= 16 КиБ из mmap\n  \
+               CACHE STATUS / FREEZE / HYDRATE Миграция шардов Кэш ↔ Диск (.tar.poler)\n  \
+               BEGIN/COMMIT/ROLLBACK/AS OF Персистентные таблицы CoW + Group Commit WAL\n",
+            poler_cli::i18n::tr(lang, poler_cli::i18n::Msg::SqlUsageHint)
+        );
+        return ExitCode::SUCCESS;
+    }
+    let query = &pos[0];
+    let root = pos.get(1).map(String::as_str);
+    run_sql_exec(query, root, force_table, lang)
+}
+
+fn run_status_cli(args: &[String]) -> ExitCode {
+    let (lang, force_table, pos) = strip_output_flags(args);
+    if pos.iter().any(|a| a == "--help" || a == "-h") {
+        println!("Usage: poler status [ROOT] [--table|--json] [--lang uk|ru|en|zh]");
+        return ExitCode::SUCCESS;
+    }
+    let root = pos.first().map(String::as_str).unwrap_or(".");
+    let use_table = force_table.unwrap_or_else(|| std::io::stdout().is_terminal());
+    if use_table {
+        println!("{}", poler_cli::i18n::tr(lang, poler_cli::i18n::Msg::StatusTitle));
+    }
+    let mut sess = poler_cli::core::protocol::CoreSession::new();
+    let idx_cmd = json!({ "id": 1, "cmd": "sql", "root": root, "query": "SELECT COUNT(*) AS files, SUM(size_bytes) AS raw_bytes FROM files" });
+    let r1 = sess.execute(&idx_cmd, true, None).unwrap_or_else(|| json!({"ok": false}));
+    let span_cmd = json!({ "id": 2, "cmd": "sql", "root": root, "query": "SHOW SPAN_CONFIG" });
+    let r2 = sess.execute(&span_cmd, true, None).unwrap_or_else(|| json!({"ok": false}));
+    if use_table {
+        print!("{}", poler_cli::i18n::render_sql_table(lang, &r1));
+        print!("{}", poler_cli::i18n::render_sql_table(lang, &r2));
+    } else {
+        println!("{}", serde_json::to_string_pretty(&json!({"ok": r1["ok"], "index": r1, "span_config": r2})).unwrap_or_default());
+    }
+    if r1.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn run_dedup_cli(args: &[String]) -> ExitCode {
+    let (lang, force_table, pos) = strip_output_flags(args);
+    if pos.iter().any(|a| a == "--help" || a == "-h") {
+        println!("Usage: poler dedup [ROOT] [--table|--json] [--lang uk|ru|en|zh]");
+        return ExitCode::SUCCESS;
+    }
+    let root = pos.first().map(String::as_str).unwrap_or(".");
+    let use_table = force_table.unwrap_or_else(|| std::io::stdout().is_terminal());
+    if use_table {
+        println!("{}", poler_cli::i18n::tr(lang, poler_cli::i18n::Msg::DedupTitle));
+        println!("{}", poler_cli::i18n::tr(lang, poler_cli::i18n::Msg::DedupModeNote));
+    }
+    run_sql_exec("DEDUP_PLAN", Some(root), force_table, lang)
+}
+
+fn run_cache_cli(args: &[String]) -> ExitCode {
+    let (lang, force_table, pos) = strip_output_flags(args);
+    if pos.iter().any(|a| a == "--help" || a == "-h") {
+        println!("Usage: poler cache [ROOT] [--table|--json] [--lang uk|ru|en|zh]");
+        return ExitCode::SUCCESS;
+    }
+    let root = pos.first().map(String::as_str).unwrap_or(".");
+    run_sql_exec("CACHE STATUS", Some(root), force_table, lang)
+}
+
+fn run_shard_migration_cli(args: &[String], op: &str, path_flag: &str) -> ExitCode {
+    let (lang, force_table, pos) = strip_output_flags(args);
+    if pos.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "Usage: poler {} [ROOT_OR_SHARD] [{} <VAULT.tar.poler>] [--table|--json] [--lang uk|ru|en|zh]",
+            op.to_lowercase(),
+            path_flag
+        );
+        return ExitCode::SUCCESS;
+    }
+    let mut target: Option<String> = None;
+    let mut vault: Option<String> = None;
+    let eq_prefix = format!("{path_flag}=");
+    let mut i = 0usize;
+    while i < pos.len() {
+        if pos[i] == path_flag {
+            let Some(v) = pos.get(i + 1) else {
+                eprintln!("poler {}: {} requires a path", op.to_lowercase(), path_flag);
+                return ExitCode::from(2);
+            };
+            vault = Some(v.clone());
+            i += 2;
+            continue;
+        } else if let Some(v) = pos[i].strip_prefix(&eq_prefix) {
+            vault = Some(v.to_string());
+            i += 1;
+            continue;
+        } else if target.is_none() {
+            target = Some(pos[i].clone());
+        }
+        i += 1;
+    }
+    let root_or_shard = target.unwrap_or_else(|| ".".to_string());
+    let esc_target = root_or_shard.replace('\'', "''");
+    let kw = if op == "FREEZE" { "TO" } else { "FROM" };
+    let sql = match vault {
+        Some(v) => format!("{op} '{esc_target}' {kw} '{}'", v.replace('\'', "''")),
+        None => format!("{op} '{esc_target}'"),
+    };
+    let root_hint = if std::path::Path::new(&root_or_shard).exists() {
+        Some(root_or_shard.as_str())
+    } else {
+        Some(".")
+    };
+    run_sql_exec(&sql, root_hint, force_table, lang)
+}
+
+fn run_curate_cli(args: &[String]) -> ExitCode {
+    let (lang, force_table, pos) = strip_output_flags(args);
+    if pos.is_empty() || pos.iter().any(|a| a == "--help" || a == "-h") {
+        println!("Usage: poler curate <DIR1> [DIR2...] [--topics <FILE.toml>] [--out <OUT_DIR>] [--table|--json] [--lang uk|ru|en|zh]");
+        return ExitCode::SUCCESS;
+    }
+    let mut dirs: Vec<String> = Vec::new();
+    let mut topics_file: Option<String> = None;
+    let mut out_dir: Option<String> = None;
+    let mut i = 0usize;
+    while i < pos.len() {
+        if pos[i] == "--topics" {
+            let Some(v) = pos.get(i + 1) else {
+                eprintln!("poler curate: --topics requires a TOML file path");
+                return ExitCode::from(2);
+            };
+            topics_file = Some(v.clone());
+            i += 2;
+            continue;
+        } else if let Some(v) = pos[i].strip_prefix("--topics=") {
+            topics_file = Some(v.to_string());
+            i += 1;
+            continue;
+        } else if pos[i] == "--out" {
+            let Some(v) = pos.get(i + 1) else {
+                eprintln!("poler curate: --out requires a directory path");
+                return ExitCode::from(2);
+            };
+            out_dir = Some(v.clone());
+            i += 2;
+            continue;
+        } else if let Some(v) = pos[i].strip_prefix("--out=") {
+            out_dir = Some(v.to_string());
+            i += 1;
+            continue;
+        }
+        dirs.push(pos[i].clone());
+        i += 1;
+    }
+    if dirs.is_empty() {
+        eprintln!("poler curate: at least one directory is required");
+        return ExitCode::from(2);
+    }
+    let quoted: Vec<String> = dirs
+        .iter()
+        .map(|d| format!("'{}'", d.replace('\'', "''")))
+        .collect();
+    let mut sql = format!("CURATE {}", quoted.join(", "));
+    if let Some(tp) = topics_file {
+        sql.push_str(&format!(" TOPICS '{}'", tp.replace('\'', "''")));
+    }
+    if let Some(od) = out_dir {
+        sql.push_str(&format!(" INTO '{}'", od.replace('\'', "''")));
+    }
+    run_sql_exec(&sql, Some(&dirs[0]), force_table, lang)
 }
 
 fn run_edit_cli(args: &[String]) -> ExitCode {
@@ -1283,6 +1465,30 @@ fn main() -> ExitCode {
         "sql" => {
             reset_sigpipe_for_cli();
             run_sql_cli(&args[2..])
+        }
+        "status" => {
+            reset_sigpipe_for_cli();
+            run_status_cli(&args[2..])
+        }
+        "dedup" => {
+            reset_sigpipe_for_cli();
+            run_dedup_cli(&args[2..])
+        }
+        "cache" => {
+            reset_sigpipe_for_cli();
+            run_cache_cli(&args[2..])
+        }
+        "freeze" => {
+            reset_sigpipe_for_cli();
+            run_shard_migration_cli(&args[2..], "FREEZE", "--to")
+        }
+        "hydrate" => {
+            reset_sigpipe_for_cli();
+            run_shard_migration_cli(&args[2..], "HYDRATE", "--from")
+        }
+        "curate" => {
+            reset_sigpipe_for_cli();
+            run_curate_cli(&args[2..])
         }
         "view" => {
             reset_sigpipe_for_cli();

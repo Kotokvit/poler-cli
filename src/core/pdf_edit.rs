@@ -854,7 +854,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let pdf_file = dir.path().join("cyrillic_test.pdf");
-        let cyrillic_text = "Сводная карта Кассиопея и Этерия (POLER)\nСтрока 142: Перемещение Алексея между Землёй и Этерией.\nТопология P³ и каузальный проектор.";
+        let cyrillic_text = "Адресный индекс t5a 0x2E69B6 (POLER)\nСтрока 142: Валидация байтовых диапазонов и нуль-копийных секций.\nПроверка криптографии и UTF-8 шрифтов.";
 
         let bytes = save_pdf_buffer(&pdf_file, cyrillic_text).unwrap();
         assert!(bytes > 0);
@@ -864,7 +864,7 @@ mod tests {
         assert!(content.starts_with(b"%PDF-"));
 
         let extracted = pdf_extract::extract_text_from_mem(&content).unwrap();
-        assert!(extracted.contains("Сводная карта"));
+        assert!(extracted.contains("Адресный индекс"));
         assert!(extracted.contains("Строка 142"));
     }
 }

@@ -15,6 +15,7 @@ pub mod compression;
 pub mod core;
 pub mod engine;
 pub mod graph;
+pub mod i18n;
 pub mod output;
 pub mod harvest;
 pub mod intent;

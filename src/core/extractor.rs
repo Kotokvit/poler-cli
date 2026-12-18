@@ -64,8 +64,11 @@ pub fn extract_text_opts(path: &Path, keep_images: bool) -> io::Result<Option<St
 
 fn extract_pdf(path: &Path) -> io::Result<String> {
     let bytes = std::fs::read(path)?;
-    match pdf_extract::extract_text_from_mem(&bytes) {
-        Ok(text) => {
+    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_extract::extract_text_from_mem(&bytes)
+    }));
+    match parsed {
+        Ok(Ok(text)) => {
             // Form-feed (\x0C) -> page divider landmark for AI & humans
             let normalized = text.replace('\x0C', "\n\n---\n\n");
             let cleaned = clean_paragraphs(&normalized);
@@ -77,9 +80,12 @@ fn extract_pdf(path: &Path) -> io::Result<String> {
                 Ok(cleaned)
             }
         }
-        Err(e) => Ok(format!(
+        Ok(Err(e)) => Ok(format!(
             "[PDF: Не вдалося видобути текстовий шар: {} (документ може бути захищений паролем або сканований)]",
             e
+        )),
+        Err(_) => Ok(String::from(
+            "[PDF: Пошкоджена або непідтримувана структура PDF (запобігання збою парсера)]",
         )),
     }
 }

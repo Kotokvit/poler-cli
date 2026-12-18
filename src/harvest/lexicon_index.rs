@@ -506,15 +506,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("poler_lex_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let f1 = dir.join("canon.md");
+        let f1 = dir.join("spec.md");
         let f2 = dir.join("draft.md");
-        let f3 = dir.join("abress.md");
-        fs::write(&f1, "Кассиопея и Нокс держат Абресс без потерь.").unwrap();
-        fs::write(&f2, "Черновик: Нокс и Абресс — удалить потом.").unwrap();
-        fs::write(&f3, "Только Абресс, без остальных имён.").unwrap();
+        let f3 = dir.join("index.md");
+        fs::write(&f1, "Криптография и Буфер держат Кристалл без потерь.").unwrap();
+        fs::write(&f2, "Черновик: Буфер и Кристалл — удалить потом.").unwrap();
+        fs::write(&f3, "Только Кристалл, без остальных ключей.").unwrap();
 
         let lpath = dir.join("test.t5x");
-        // 1) Нечёткий поиск с опечаткой «касиопея» (1 пропуск 'с') при fuzzy=1
+        // 1) Нечёткий поиск с опечаткой «криптографея» (1 замена и->е) при fuzzy=1
         let m1 = query_lexicon(
             &lpath,
             42,
@@ -525,16 +525,16 @@ mod tests {
             false,
             &[],
             &[],
-            "касиопея",
+            "криптографея",
             1,
             false,
         )
         .unwrap();
         assert!(!m1.is_warm);
         assert_eq!(m1.candidate_files, vec![f1.clone()]);
-        assert!(m1.matched_terms.iter().any(|t| t == "кассиопея"));
+        assert!(m1.matched_terms.iter().any(|t| t == "криптография"));
 
-        // 2) Повторный запрос: тёплый кэш .t5x + булева связка «Нокс AND Абресс -черновик»
+        // 2) Повторный запрос: тёплый кэш .t5x + булева связка «Буфер AND Кристалл -черновик»
         let m2 = query_lexicon(
             &lpath,
             42,
@@ -545,7 +545,7 @@ mod tests {
             false,
             &[],
             &[],
-            "Нокс AND Абресс -черновик",
+            "Буфер AND Кристалл -черновик",
             0,
             true,
         )
